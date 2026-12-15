@@ -1467,7 +1467,8 @@ impl MimeFactory {
 
         let kml_file = location::get_message_kml(self.msg.timestamp_sort, latitude, longitude);
         let part = MimePart::new("application/vnd.google-earth.kml+xml", kml_file)
-            .attachment("message.kml");
+            .attachment("message.kml")
+            .transfer_encoding("binary");
         Some(part)
     }
 
@@ -1484,7 +1485,8 @@ impl MimeFactory {
         };
 
         let part = MimePart::new("application/vnd.google-earth.kml+xml", kml_content)
-            .attachment("location.kml");
+            .attachment("location.kml")
+            .transfer_encoding("binary");
         Ok(Some((part, last_added_location_timestamp)))
     }
 
@@ -2148,7 +2150,9 @@ async fn build_body_file(context: &Context, msg: &Message) -> Result<MimePart<'s
     // at least on tested Thunderbird and Gma'l in 2017.
     // But I've heard about problems with inline and outl'k, so we just use the attachment-type until we
     // run into other problems ...
-    let mail = MimePart::new(mimetype, body).attachment(sanitize_bidi_characters(&file_name));
+    let mail = MimePart::new(mimetype, body)
+        .attachment(sanitize_bidi_characters(&file_name))
+        .transfer_encoding("binary");
 
     Ok(mail)
 }
