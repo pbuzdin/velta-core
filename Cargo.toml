@@ -21,11 +21,12 @@ opt-level = 0
 [profile.fuzz]
 inherits = "test"
 
-# Always optimize dependencies.
+# Always optimize dependencies to make the tests run faster.
+# Dependencies only need to be compiled once, so it saves time during development.
 # This does not apply to crates in the workspace.
 # <https://doc.rust-lang.org/cargo/reference/profiles.html#overrides>
 [profile.dev.package."*"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release]
 lto = true
