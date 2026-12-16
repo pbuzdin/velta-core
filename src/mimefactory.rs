@@ -9,6 +9,7 @@ use deltachat_contact_tools::sanitize_bidi_characters;
 use iroh_gossip::proto::TopicId;
 use mail_builder::headers::HeaderType;
 use mail_builder::headers::address::Address;
+use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::raw::Raw;
 use mail_builder::headers::text::Text;
 use mail_builder::mime::MimePart;
@@ -38,6 +39,7 @@ use crate::smtp::queue::{
     Encryption as QueuedEncryption, QueuedMail, SideEffects as QueueSideEffects, ToBeQueuedMail,
 };
 use crate::stock_str;
+use crate::tools::create_id;
 use crate::tools::{IsNoneOrEmpty, create_outgoing_rfc724_mid, remove_subject_prefix, time};
 use crate::webxdc::StatusUpdateSerial;
 
@@ -1320,11 +1322,11 @@ impl MimeFactory {
 
             // Multiple parts, render as multipart.
             if self.msg.param.get_cmd() == SystemMessage::MultiDeviceSync {
-                MimePart::new("multipart/report; report-type=multi-device-sync", parts)
+                multipart("multipart/report; report-type=multi-device-sync", parts)
             } else if self.msg.param.get_cmd() == SystemMessage::WebxdcStatusUpdate {
-                MimePart::new("multipart/report; report-type=status-update", parts)
+                multipart("multipart/report; report-type=status-update", parts)
             } else {
-                MimePart::new("multipart/mixed", parts)
+                multipart("multipart/mixed", parts)
             }
         };
 
@@ -1435,7 +1437,7 @@ impl MimeFactory {
                 // for compatibility with chatmail relays
                 // that allow to send these messages unencrypted,
                 // but only as long as they have this MIME structure.
-                MimePart::new("multipart/mixed", vec![message])
+                multipart("multipart/mixed", vec![message])
             } else {
                 message
             };
@@ -1929,7 +1931,7 @@ impl MimeFactory {
                 None
             };
             if let Some(html) = html {
-                main_part = MimePart::new(
+                main_part = multipart(
                     "multipart/alternative",
                     vec![main_part, MimePart::new("text/html", html)],
                 )
@@ -2049,7 +2051,7 @@ impl MimeFactory {
 /// Takes the encrypted part, wraps it in a MimePart,
 /// and sets the appropriate Content-Type for the outer message
 pub(crate) fn wrap_encrypted_part(encrypted: String) -> MimePart<'static> {
-    MimePart::new(
+    multipart(
         "multipart/encrypted; protocol=\"application/pgp-encrypted\"",
         vec![
             // Autocrypt part 1
@@ -2300,7 +2302,7 @@ fn mdn_body(rfc724_mid: &str, additional_msg_ids: Vec<String>) -> MimePart<'stat
             + "\r\n"
     };
 
-    MimePart::new(
+    multipart(
         "multipart/report; report-type=disposition-notification",
         vec![
             text_part,
@@ -2408,7 +2410,7 @@ fn keyupdate_body() -> MimePart<'static> {
         "message/disposition-notification",
         "Disposition: automatic-action/MDN-sent-automatically; processed\r\n",
     );
-    MimePart::new(
+    multipart(
         "multipart/report; report-type=disposition-notification",
         vec![text_part, machine_part],
     )
@@ -2455,6 +2457,18 @@ pub(crate) fn part_to_bytes(message: MimePart<'static>) -> Vec<u8> {
     let mut raw_message = Vec::new();
     message.write_part(&mut raw_message);
     raw_message
+}
+
+/// Creates multipart message with a custom MIME boundary.
+///
+/// mail-builder as of version 2.0.1 generates MIME boundaries using custom RNG
+/// to avoid dependency on `rand` crate: <https://github.com/stalwartlabs/mail-builder/issues/3>
+/// We depend on `rand` anyway, so can as well use unpredictable cryptographic RNG.
+fn multipart(content_type: &'static str, parts: Vec<MimePart<'static>>) -> MimePart<'static> {
+    MimePart::new(
+        ContentType::new(content_type).attribute("boundary", create_id()),
+        parts,
+    )
 }
 
 #[cfg(test)]
