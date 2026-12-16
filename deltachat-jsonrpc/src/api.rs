@@ -11,9 +11,9 @@ pub use deltachat::accounts::Accounts;
 use deltachat::blob::BlobObject;
 use deltachat::calls::ice_servers;
 use deltachat::chat::{
-    self, Chat, ChatId, ChatItem, MessageListOptions, add_contact_to_chat, forward_msgs,
-    forward_msgs_2ctx, get_chat_media, get_chat_msgs, get_chat_msgs_ext, markfresh_chat,
-    marknoticed_all_chats, marknoticed_chat, remove_contact_from_chat,
+    self, Chat, ChatId, MessageListOptions, add_contact_to_chat, forward_msgs, forward_msgs_2ctx,
+    get_chat_media, get_chat_msgs_ext, markfresh_chat, marknoticed_all_chats, marknoticed_chat,
+    remove_contact_from_chat,
 };
 use deltachat::chatlist::Chatlist;
 use deltachat::config::{Config, get_all_ui_config_keys};
@@ -23,7 +23,7 @@ use deltachat::ephemeral::Timer;
 use deltachat::imex;
 use deltachat::location;
 use deltachat::message::{
-    self, Message, MessageState, MsgId, Viewtype, delete_msgs_ext, get_existing_msg_ids,
+    self, Message, MsgId, Viewtype, delete_msgs_ext, get_existing_msg_ids,
     get_msg_read_receipt_count, get_msg_read_receipts, markseen_msgs,
 };
 use deltachat::peer_channels::{
@@ -40,6 +40,8 @@ use sanitize_filename::is_sanitized;
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock, watch};
 use types::login_param::EnteredLoginParam;
+use types::login_param::JsonrpcTransportServerMetadata;
+use types::login_param::VeltaTransportState; // Velta #24 (#189)
 use yerpc::rpc;
 
 pub mod types;
@@ -209,6 +211,20 @@ impl CommandApi {
         self.accounts.write().await.add_account().await
     }
 
+    /// Velta: register the push device token (the `webpush:<url>|<pubkey>|<auth>`
+    /// serialization) for every account; the core treats it as opaque, encrypts
+    /// it to the notifier key and registers it via IMAP METADATA when io runs.
+    /// Formerly a `velta_set_push_device_token` shim intercept (#225).
+    async fn set_push_device_token(&self, token: String) -> Result<()> {
+        self.accounts.read().await.set_push_device_token(&token)
+    }
+
+    /// Velta: explicitly clear the device token and remove relay metadata on
+    /// connected IMAP sessions. Empty strings are never sent or encrypted.
+    async fn clear_push_device_token(&self) -> Result<bool> {
+        self.accounts.read().await.clear_push_device_token().await
+    }
+
     /// Imports/migrated an existing account from a database path into this account manager.
     /// Returns the ID of new account.
     async fn migrate_account(&self, path_to_db: String) -> Result<u32> {
@@ -266,13 +282,39 @@ impl CommandApi {
 
     /// Starts background tasks for all accounts.
     async fn start_io_for_all_accounts(&self) -> Result<()> {
-        self.accounts.write().await.start_io().await;
+        // Velta #21 (#176): no account manager lock across IO start/stop.
+        // Holding the write lock while a scheduler stop waits out its
+        // IMAP/SMTP tasks (up to 30 s each) blocked every other RPC.
+        let contexts: Vec<_> = {
+            let accounts = self.accounts.read().await;
+            accounts
+                .get_all()
+                .into_iter()
+                .filter_map(|id| accounts.get_account(id))
+                .collect()
+        };
+        for ctx in contexts {
+            ctx.start_io().await;
+        }
         Ok(())
     }
 
     /// Stops background tasks for all accounts.
     async fn stop_io_for_all_accounts(&self) -> Result<()> {
-        self.accounts.write().await.stop_io().await;
+        // Velta #21 (#176): see start_io_for_all_accounts; stops run in parallel.
+        let contexts: Vec<_> = {
+            let accounts = self.accounts.read().await;
+            accounts
+                .get_all()
+                .into_iter()
+                .filter_map(|id| accounts.get_account(id))
+                .collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for ctx in contexts {
+            set.spawn(async move { ctx.stop_io().await });
+        }
+        while set.join_next().await.is_some() {}
         Ok(())
     }
 
@@ -579,6 +621,62 @@ impl CommandApi {
             .map(|t| t.into())
             .collect();
         Ok(res)
+    }
+
+    /// Velta #24 (#189): pause or resume a transport. A paused transport
+    /// keeps its address and stored mail but sends nothing and is not
+    /// fetched at the next IO start. Fully reversible.
+    async fn set_transport_enabled(
+        &self,
+        account_id: u32,
+        addr: String,
+        enabled: bool,
+    ) -> Result<()> {
+        let ctx = self.get_context(account_id).await?;
+        deltachat::transport::velta_set_transport_enabled(&ctx, &addr, enabled).await
+    }
+
+    /// Velta #24 (#189): the paused state per transport address, in
+    /// list_transports order.
+    async fn list_transport_states(&self, account_id: u32) -> Result<Vec<VeltaTransportState>> {
+        let ctx = self.get_context(account_id).await?;
+        Ok(deltachat::transport::velta_transport_states(&ctx)
+            .await?
+            .into_iter()
+            .map(|(addr, enabled)| VeltaTransportState { addr, enabled })
+            .collect())
+    }
+
+    /// Returns relay capabilities per transport address, as advertised by the
+    /// relays over IMAP METADATA: the iroh relay URL, whether push device
+    /// tokens are accepted, whether TURN credentials for calls were handed
+    /// out, and the relay's app versions. Transports the scheduler has not
+    /// connected to yet are absent. Velta #15.
+    async fn get_server_metadata(
+        &self,
+        account_id: u32,
+    ) -> Result<BTreeMap<String, JsonrpcTransportServerMetadata>> {
+        let ctx = self.get_context(account_id).await?;
+        let meta = ctx.get_server_metadata().await?;
+        Ok(meta
+            .into_iter()
+            .map(|(addr, m)| {
+                (
+                    addr,
+                    JsonrpcTransportServerMetadata {
+                        iroh_relay: m.iroh_relay,
+                        supports_push: m.supports_push,
+                        has_turn: m.has_turn,
+                        app_versions: m.app_versions,
+                        comment: m.comment,
+                        admin: m.admin,
+                        can_idle: m.can_idle,
+                        can_compress: m.can_compress,
+                        max_smtp_rcpt_to: m.max_smtp_rcpt_to,
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Removes a transport.
@@ -1241,21 +1339,13 @@ impl CommandApi {
     ) -> Result<Option<u32>> {
         let ctx = self.get_context(account_id).await?;
 
-        // TODO: implement this in core with an SQL query, that will be way faster
-        let messages = get_chat_msgs(&ctx, ChatId::new(chat_id)).await?;
-        let mut first_unread_message_id = None;
-        for item in messages.into_iter().rev() {
-            if let ChatItem::Message { msg_id } = item {
-                match msg_id.get_state(&ctx).await? {
-                    MessageState::InSeen => break,
-                    MessageState::InFresh | MessageState::InNoticed => {
-                        first_unread_message_id = Some(msg_id)
-                    }
-                    _ => continue,
-                }
-            }
-        }
-        Ok(first_unread_message_id.map(|id| id.to_u32()))
+        // Velta patch (#684, #682): one indexed SQL query in core instead
+        // of the N+1 walk over get_chat_msgs() + per-message get_state()
+        // (528 ms on a 50k-message chat). Same semantics; see
+        // chat::get_first_unread_msg_id().
+        Ok(chat::get_first_unread_msg_id(&ctx, ChatId::new(chat_id))
+            .await?
+            .map(|id| id.to_u32()))
     }
 
     /// Set mute duration of a chat.
@@ -1384,6 +1474,21 @@ impl CommandApi {
         }
     }
 
+    /// Newest visible message IDs for bounded tail reconciliation.
+    async fn get_last_message_ids(
+        &self,
+        account_id: u32,
+        chat_id: u32,
+        limit: u32,
+    ) -> Result<Vec<u32>> {
+        let ctx = self.get_context(account_id).await?;
+        Ok(chat::get_last_message_ids(&ctx, ChatId::new(chat_id), limit)
+            .await?
+            .into_iter()
+            .map(|id| id.to_u32())
+            .collect())
+    }
+
     /// Get all messages belonging to a chat.
     ///
     /// Similar to `get_message_ids` / `getMessageIds`,
@@ -1418,6 +1523,35 @@ impl CommandApi {
             .with_context(|| format!("Failed to load message {msg_id} for account {account_id}"))?
             .with_context(|| format!("Message {msg_id} does not exist for account {account_id}"))?;
         Ok(message_object)
+    }
+
+    // Velta #14 reply-thread queries (see chat.rs get_reply_ids).
+    async fn get_reply_ids(
+        &self,
+        account_id: u32,
+        chat_id: u32,
+        message_id: u32,
+    ) -> Result<Vec<u32>> {
+        let ctx = self.get_context(account_id).await?;
+        let ids =
+            deltachat::chat::get_reply_ids(&ctx, ChatId::new(chat_id), MsgId::new(message_id))
+                .await?;
+        Ok(ids.iter().map(|id| id.to_u32()).collect())
+    }
+
+    // Velta #14 reply-thread queries: quoted msg id -> reply count.
+    async fn get_reply_counts(
+        &self,
+        account_id: u32,
+        chat_id: u32,
+    ) -> Result<std::collections::HashMap<u32, u32>> {
+        let ctx = self.get_context(account_id).await?;
+        let pairs = deltachat::chat::get_reply_counts(&ctx, ChatId::new(chat_id)).await?;
+        let mut out = std::collections::HashMap::new();
+        for (id, n) in pairs {
+            out.insert(id.to_u32(), n);
+        }
+        Ok(out)
     }
 
     async fn get_message_html(&self, account_id: u32, message_id: u32) -> Result<Option<String>> {
@@ -1845,9 +1979,21 @@ impl CommandApi {
 
     /// Parses a vCard file located at the given path. Returns contacts in their original order.
     async fn parse_vcard(&self, path: String) -> Result<Vec<VcardContact>> {
-        let vcard = fs::read(Path::new(&path)).await?;
-        let vcard = str::from_utf8(&vcard)?;
-        Ok(deltachat_contact_tools::parse_vcard(vcard)
+        // Velta patch (#547): attachments may be sealed on store — read
+        // through the seal-aware blob reader, or a sealed .vcf fails
+        // from_utf8 and every shared-contact card shows the message
+        // summary instead of the contact name.
+        let vcard = match self.get_selected_account_id().await {
+            Some(id) => {
+                let ctx = self.get_context(id).await?;
+                String::from_utf8(
+                    deltachat::blob::open_blob(&ctx, Path::new(&path))?.read_all()?,
+                )?
+            }
+            // No selected account: no sealing either (headless/tests).
+            None => str::from_utf8(&fs::read(Path::new(&path)).await?)?.to_string(),
+        };
+        Ok(deltachat_contact_tools::parse_vcard(&vcard)
             .into_iter()
             .map(|c| c.into())
             .collect())
@@ -1858,9 +2004,9 @@ impl CommandApi {
     /// Returns the ids of created/modified contacts in the order they appear in the vCard.
     async fn import_vcard(&self, account_id: u32, path: String) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
-        let vcard = tokio::fs::read(Path::new(&path)).await?;
-        let vcard = str::from_utf8(&vcard)?;
-        Ok(deltachat::contact::import_vcard(&ctx, vcard)
+        // Velta patch (#547): seal-aware read — see parse_vcard above.
+        let vcard = String::from_utf8(deltachat::blob::open_blob(&ctx, Path::new(&path))?.read_all()?)?;
+        Ok(deltachat::contact::import_vcard(&ctx, &vcard)
             .await?
             .into_iter()
             .map(|c| c.to_u32())
@@ -2070,7 +2216,22 @@ impl CommandApi {
     /// Indicate that the network likely has come back.
     /// or just that the network conditions might have changed
     async fn maybe_network(&self) -> Result<()> {
-        self.accounts.read().await.maybe_network().await;
+        // Velta #17: do not hold the account manager lock while interrupting.
+        // The interrupts wait on each scheduler's lock, which an IO restart
+        // holds while tasks stuck on a dead proxy wind down (up to 30 s per
+        // task); a start_io/stop_io writer queued meanwhile then blocked
+        // every other RPC (get_chat, get_messages: chat switching hung).
+        let contexts: Vec<_> = {
+            let accounts = self.accounts.read().await;
+            accounts
+                .get_all()
+                .into_iter()
+                .filter_map(|id| accounts.get_account(id))
+                .collect()
+        };
+        for ctx in contexts {
+            ctx.maybe_network().await;
+        }
         Ok(())
     }
 
@@ -2418,6 +2579,18 @@ impl CommandApi {
         let ctx = self.get_context(account_id).await?;
         let message_ids: Vec<MsgId> = message_ids.into_iter().map(MsgId::new).collect();
         chat::resend_msgs(&ctx, &message_ids).await
+    }
+
+    /// Velta #394: resend one message through `addr`. An empty `addr` picks
+    /// the next relay in send order, skipping the one that last failed.
+    async fn resend_message_via(
+        &self,
+        account_id: u32,
+        message_id: u32,
+        addr: String,
+    ) -> Result<()> {
+        let ctx = self.get_context(account_id).await?;
+        chat::resend_msg_via(&ctx, MsgId::new(message_id), &addr).await
     }
 
     /// @deprecated as of 2026-04; use `send_msg` with `Viewtype::Sticker` instead.

@@ -491,6 +491,24 @@ pub(crate) async fn receive_imf_inner(
         }
     };
 
+    // Velta patch (#31, #470): a signed message from a key-contact that
+    // carries Chat-Velta-Xfer marks the contact as able to fetch iroh file
+    // tickets. Never cleared by messages without it (the contact's other
+    // devices may lack the feature; they get the email copy).
+    if fingerprint.is_some()
+        && !from_id.is_special()
+        && mime_parser.get_header(HeaderDef::ChatVeltaXfer) == Some("1")
+    {
+        context
+            .set_ui_config(
+                &format!("ui.velta.xfer.peer.{}", from_id.to_u32()),
+                Some(&tools::time().to_string()),
+            )
+            .await
+            .log_err(context)
+            .ok();
+    }
+
     // Lookup parent message.
     //
     // This may be useful to assign the message to
@@ -1627,6 +1645,25 @@ async fn add_parts(
                 context,
                 "Ignoring ephemeral timer change to {ephemeral_timer:?} because it is outdated."
             );
+        }
+    } else if !chat_id.is_special()
+        && !mime_parser.parts.is_empty()
+        && mime_parser.is_system_message == SystemMessage::EphemeralTimerChanged
+    {
+        // Velta patch (#479): an explicit timer change that equals the current
+        // value still has to leave its timestamp behind. Otherwise the newest-first
+        // sync applies "off" (no-op, nothing recorded) and then an older "1 hour"
+        // change, which is newer than the stored timestamp 0, wins.
+        // (Admin groups #177 archived at core 2.71.0: no admin check here.)
+        let members = chat::get_chat_contacts(context, chat_id).await?;
+        if !members.contains(&ContactId::SELF) || members.contains(&from_id) {
+            chat_id
+                .update_timestamp(
+                    context,
+                    Param::EphemeralSettingsTimestamp,
+                    mime_parser.timestamp_sent,
+                )
+                .await?;
         }
     }
 

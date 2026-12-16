@@ -203,3 +203,46 @@ where
         }
     }
 }
+
+/// Relay capabilities of one transport, as advertised over IMAP METADATA.
+#[derive(Serialize, Deserialize, TypeDef, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JsonrpcTransportServerMetadata {
+    /// iroh relay URL advertised by the relay, if any.
+    pub iroh_relay: Option<String>,
+
+    /// True if the relay accepts push device tokens.
+    pub supports_push: bool,
+
+    /// True if the relay handed out TURN credentials for calls.
+    pub has_turn: bool,
+
+    /// Relay app versions, raw JSON string, if advertised.
+    pub app_versions: Option<String>,
+
+    /// IMAP METADATA `/shared/comment`.
+    pub comment: Option<String>,
+
+    /// IMAP METADATA `/shared/admin`.
+    pub admin: Option<String>,
+
+    /// IMAP IDLE (instant delivery) support; null until connected.
+    pub can_idle: Option<bool>,
+
+    /// IMAP COMPRESS=DEFLATE support; null until connected.
+    pub can_compress: Option<bool>,
+
+    /// Max recipients per SMTP message (`maxsmtprecipients`), if advertised.
+    pub max_smtp_rcpt_to: Option<u32>,
+}
+
+/// One transport's paused state (Velta #24, #189).
+#[derive(Serialize, Deserialize, TypeDef, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VeltaTransportState {
+    /// Transport email address.
+    pub addr: String,
+
+    /// False when the user paused this relay: no fetch, no sends.
+    pub enabled: bool,
+}

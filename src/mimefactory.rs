@@ -12,7 +12,6 @@ use mail_builder::headers::address::Address;
 use mail_builder::headers::raw::Raw;
 use mail_builder::headers::text::Text;
 use mail_builder::mime::MimePart;
-use tokio::fs;
 
 use crate::aheader::{Aheader, EncryptPreference};
 use crate::blob::BlobObject;
@@ -1206,6 +1205,33 @@ impl MimeFactory {
             mail_builder::headers::raw::Raw::new("1.0").into(),
         ));
 
+        // Velta patch (#659): "sent from Velta" hint. Encrypted mail only, so
+        // it stays in the protected part; `ui.velta.client_marker` = "0"
+        // turns it off.
+        if self.encryption.is_encrypted()
+            && context
+                .get_ui_config("ui.velta.client_marker")
+                .await?
+                .as_deref()
+                != Some("0")
+        {
+            headers.push((
+                "Chat-Velta-Client",
+                mail_builder::headers::raw::Raw::new("1").into(),
+            ));
+        }
+
+        // Velta patch (#31, #470): encrypted mail only, and only once the app
+        // turned the transfer on (`ui.velta.xfer` = "1").
+        if self.encryption.is_encrypted()
+            && context.get_ui_config("ui.velta.xfer").await?.as_deref() == Some("1")
+        {
+            headers.push((
+                "Chat-Velta-Xfer",
+                mail_builder::headers::raw::Raw::new("1").into(),
+            ));
+        }
+
         if self.req_mdn {
             // we use "Chat-Disposition-Notification-To"
             // because replies to "Disposition-Notification-To" are weird in many cases
@@ -2120,6 +2146,7 @@ fn must_have_only_one_recipient<'a>(msg: &'a Message, chat: &Chat) -> Option<Res
     }
 }
 
+#[allow(clippy::unused_async)] // Velta #22: read_bytes() is sync; the async shape matches upstream
 async fn build_body_file(context: &Context, msg: &Message) -> Result<MimePart<'static>> {
     let file_name = msg.get_filename().context("msg has no file")?;
     let blob = msg
@@ -2131,7 +2158,7 @@ async fn build_body_file(context: &Context, msg: &Message) -> Result<MimePart<'s
         .get(Param::MimeType)
         .unwrap_or("application/octet-stream")
         .to_string();
-    let body = fs::read(blob.to_abs_path()).await?;
+    let body = blob.read_bytes(context)?;
 
     // create mime part, for Content-Disposition, see RFC 2183.
     // `Content-Disposition: attachment` seems not to make a difference to `Content-Disposition: inline`
@@ -2143,12 +2170,13 @@ async fn build_body_file(context: &Context, msg: &Message) -> Result<MimePart<'s
     Ok(mail)
 }
 
+#[allow(clippy::unused_async)] // Velta #22: read_bytes() is sync; the async shape matches upstream
 async fn build_avatar_file(context: &Context, path: &str) -> Result<String> {
     let blob = match path.starts_with("$BLOBDIR/") {
         true => BlobObject::from_name(context, path)?,
         false => BlobObject::from_path(context, path.as_ref())?,
     };
-    let body = fs::read(blob.to_abs_path()).await?;
+    let body = blob.read_bytes(context)?;
     let encoded_body = base64::engine::general_purpose::STANDARD
         .encode(&body)
         .chars()

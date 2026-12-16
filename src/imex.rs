@@ -208,6 +208,9 @@ async fn import_backup(
 ) -> Result<()> {
     let backup_file = File::open(backup_to_import).await?;
     let file_size = backup_file.metadata().await?.len();
+    if file_size == 0 {
+        bail!("backup file is empty");
+    }
     info!(
         context,
         "Import \"{}\" ({} bytes) to \"{}\".",
@@ -304,7 +307,7 @@ where
                 .read
                 .saturating_add(usize_to_u64(buf.filled().len() - before));
 
-            let progress = std::cmp::min(1000 * *this.read / *this.file_size, 999) as u16;
+            let progress = imex_permille(*this.read, *this.file_size);
             if progress > *this.last_progress {
                 this.context.emit_event(EventType::ImexProgress(progress));
                 *this.last_progress = progress;
@@ -402,6 +405,12 @@ async fn import_backup_stream_inner<R: tokio::io::AsyncRead + Unpin>(
             .ok();
     }
     if res.is_ok() {
+        crate::blob::migrate_plaintext_blobs(context)
+            .await
+            .log_err(context)
+            .ok();
+    }
+    if res.is_ok() {
         delete_and_reset_all_device_msgs(context)
             .await
             .log_err(context)
@@ -481,7 +490,7 @@ async fn export_backup(context: &Context, dir: &Path, passphrase: String) -> Res
     let mut file_size = 0;
     file_size += temp_db_path.metadata()?.len();
     for blob in blobdir.iter() {
-        file_size += blob.to_abs_path().metadata()?.len()
+        file_size += blob.plaintext_len(context)?
     }
 
     export_backup_stream(context, &temp_db_path, blobdir, file, file_size)
@@ -540,7 +549,7 @@ where
         if let std::task::Poll::Ready(Ok(written)) = res {
             *this.written = this.written.saturating_add(usize_to_u64(written));
 
-            let progress = std::cmp::min(1000 * *this.written / *this.file_size, 999) as u16;
+            let progress = imex_permille(*this.written, *this.file_size);
             if progress > *this.last_progress {
                 this.context.emit_event(EventType::ImexProgress(progress));
                 *this.last_progress = progress;
@@ -564,6 +573,29 @@ where
     }
 }
 
+/// Velta patch (#483): exports the database only (schema, messages, keys; no
+/// blobdir entries). Same tar layout as [`export_backup_stream`] minus the
+/// blobs, so `import_backup_stream` imports it unchanged.
+pub(crate) async fn export_database_stream<W>(
+    context: &Context,
+    temp_db_path: &Path,
+    writer: W,
+    file_size: u64,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + tokio::io::AsyncWriteExt + Unpin + Send + 'static,
+{
+    let writer = ProgressWriter::new(writer, context.clone(), file_size);
+    let mut builder = tokio_tar::Builder::new(writer);
+
+    builder
+        .append_path_with_name(temp_db_path, DBFILE_BACKUP_NAME)
+        .await?;
+
+    builder.finish().await?;
+    Ok(())
+}
+
 /// Exports the database and blobs into a stream.
 pub(crate) async fn export_backup_stream<'a, W>(
     context: &'a Context,
@@ -583,9 +615,19 @@ where
         .await?;
 
     for blob in blobdir.iter() {
-        let mut file = File::open(blob.to_abs_path()).await?;
+        let mut source = blob.open(context)?;
+        let plaintext_len = source.len();
+        let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let mut writer = tokio_util::io::SyncIoBridge::new(writer);
+        let copy = tokio::task::spawn_blocking(move || std::io::copy(&mut source, &mut writer));
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_size(plaintext_len);
+        header.set_mode(0o644);
         let path_in_archive = PathBuf::from(BLOBS_BACKUP_NAME).join(blob.as_name());
-        builder.append_file(path_in_archive, &mut file).await?;
+        builder
+            .append_data(&mut header, path_in_archive, &mut reader)
+            .await?;
+        copy.await??;
     }
 
     builder.finish().await?;
@@ -779,6 +821,16 @@ async fn export_database(context: &Context, dest: &Path, passphrase: String) -> 
                 [],
             )
             .ok(); // Deprecated 2025-07. If verified_one_on_one_chats was not set, this errors, which we ignore
+            // Velta patch (#393): karma is local. The table holds salted
+            // hashes of the route address; the salt makes those hashes
+            // reversible for an IPv4. Neither leaves in a backup.
+            conn.execute("DROP TABLE IF EXISTS backup.velta_smtp_karma", [])
+                .context("failed to drop relay karma from backup")?;
+            conn.execute(
+                "DELETE FROM backup.config                  WHERE keyname IN ('ui.velta.karma_salt', 'ui.velta.karma')",
+                [],
+            )
+            .context("failed to drop relay karma config from backup")?;
             conn.execute("DETACH DATABASE backup", [])
                 .context("failed to detach backup database")?;
             res?;
@@ -796,6 +848,16 @@ async fn check_backup_version(context: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Thousandths of `total`, capped at 999 so the final 1000 stays the caller's.
+/// A zero total is an empty file or a lied size: dividing would panic the import.
+#[expect(clippy::arithmetic_side_effects)]
+fn imex_permille(done: u64, total: u64) -> u16 {
+    if total == 0 {
+        return 0;
+    }
+    std::cmp::min(1000u64.saturating_mul(done) / total, 999) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -805,6 +867,14 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::test_utils::{TestContext, TestContextManager, alice_keypair};
+
+    #[test]
+    fn imex_permille_empty_file_does_not_divide() {
+        assert_eq!(imex_permille(0, 0), 0);
+        assert_eq!(imex_permille(1, 0), 0);
+        assert_eq!(imex_permille(50, 100), 500);
+        assert_eq!(imex_permille(100, 100), 999);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_export_public_key_to_asc_file() {

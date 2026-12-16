@@ -12,7 +12,7 @@ use humansize::format_size;
 use num_traits::FromPrimitive;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use tokio::{fs, io};
+use tokio::fs;
 
 use crate::blob::BlobObject;
 use crate::chat::{Chat, ChatId, ChatIdBlocked, ChatVisibility, send_msg};
@@ -704,7 +704,7 @@ impl Message {
         let path = self
             .get_file(context)
             .context("vCard message does not have an attachment")?;
-        let bytes = tokio::fs::read(path).await?;
+        let bytes = read_file(context, &path).await?;
         let vcard_contents = std::str::from_utf8(&bytes).context("vCard is not a valid UTF-8")?;
         Ok(parse_vcard(vcard_contents))
     }
@@ -712,13 +712,15 @@ impl Message {
     /// Save file copy at the user-provided path.
     pub async fn save_file(&self, context: &Context, path: &Path) -> Result<()> {
         let path_src = self.get_file(context).context("No file")?;
-        let mut src = fs::OpenOptions::new().read(true).open(path_src).await?;
+        let mut src = crate::blob::open_blob(context, &path_src)?;
         let mut dst = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .await?;
-        io::copy(&mut src, &mut dst).await?;
+            .await?
+            .into_std()
+            .await;
+        tokio::task::spawn_blocking(move || std::io::copy(&mut src, &mut dst)).await??;
         Ok(())
     }
 
@@ -938,6 +940,27 @@ impl Message {
     /// Returns true if message is auto-generated.
     pub fn is_bot(&self) -> bool {
         self.param.get_bool(Param::Bot).unwrap_or_default()
+    }
+
+    /// Velta patch (#659): true if the message came, signed and encrypted,
+    /// with the `Chat-Velta-Client` hint. Any client can set it.
+    pub fn is_from_velta(&self) -> bool {
+        self.param.get_bool(Param::VeltaClient).unwrap_or_default()
+    }
+
+    /// Velta patch (#391): relay address that sent this message, or last tried.
+    pub fn velta_smtp_via(&self) -> Option<String> {
+        self.param.get(Param::VeltaSmtpVia).map(str::to_string)
+    }
+
+    /// Velta patch (#391): last SMTP reply stored for the retry-limit failure.
+    pub fn velta_smtp_err(&self) -> Option<String> {
+        self.param.get(Param::VeltaSmtpErr).map(str::to_string)
+    }
+
+    /// Velta patch (#394): relay address this send is bound to.
+    pub fn velta_smtp_bind(&self) -> Option<String> {
+        self.param.get(Param::VeltaSmtpBind).map(str::to_string)
     }
 
     /// Return the ephemeral timer duration for a message.
@@ -1175,7 +1198,7 @@ impl Message {
 
     /// Updates message state from the vCard attachment.
     pub(crate) async fn try_set_vcard(&mut self, context: &Context, path: &Path) -> Result<()> {
-        let vcard = fs::read(path)
+        let vcard = read_file(context, path)
             .await
             .with_context(|| format!("Could not read {path:?}"))?;
         if let Some(summary) = get_vcard_summary(&vcard) {

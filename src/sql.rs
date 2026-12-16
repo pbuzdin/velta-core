@@ -64,6 +64,32 @@ pub struct Sql {
 
     /// Cache of `config` table.
     pub(crate) config_cache: RwLock<HashMap<String, Option<String>>>,
+
+    /// Velta #22: serializes config setters and cache fills, so the cache
+    /// lock itself is never held across an SQL await.
+    config_mtx: tokio::sync::Mutex<()>,
+
+    /// Velta #26 (#241): bumped by every config write/uncache/import BEFORE
+    /// it changes the DB, so a cache-miss read (no mutex) that raced a write
+    /// does not store its now-stale value in the cache.
+    config_gen: std::sync::atomic::AtomicU64,
+}
+
+/// Velta #22 diagnostics: slow SQL calls since the last drain (bounded).
+static SLOW_SQL: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// Velta #22 diagnostics: records a pool wait or connection hold >= 2 s.
+fn note_slow_sql(query_only: bool, wait_ms: u128, hold_ms: u128) {
+    if wait_ms < 2000 && hold_ms < 2000 {
+        return;
+    }
+    let kind = if query_only { "read" } else { "write" };
+    let mut log = SLOW_SQL.lock();
+    if log.len() < 64 {
+        log.push(format!(
+            "slow sql: {kind} connection waited {wait_ms} ms, held {hold_ms} ms"
+        ));
+    }
 }
 
 impl Sql {
@@ -74,6 +100,8 @@ impl Sql {
             pool: Default::default(),
             is_encrypted: Default::default(),
             config_cache: Default::default(),
+            config_mtx: Default::default(),
+            config_gen: Default::default(), // Velta #26
         }
     }
 
@@ -135,6 +163,9 @@ impl Sql {
         // values from there. And clear it immediately so as not to forget in case of errors.
         let mut config_cache = self.config_cache.write().await;
         config_cache.clear();
+        // Velta #26: in-flight cache-miss reads must not refill pre-import values.
+        self.config_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         let query_only = false;
         self.call(query_only, move |conn| {
@@ -294,6 +325,12 @@ impl Sql {
         Ok(())
     }
 
+    /// Velta #22 diagnostics: recent slow SQL calls (oldest first), drained
+    /// by the embedding app into its log.
+    pub fn take_slow_sql_log() -> Vec<String> {
+        std::mem::take(&mut *SLOW_SQL.lock())
+    }
+
     /// Allocates a connection and calls `function` with the connection.
     ///
     /// If `query_only` is true, allocates read-only connection,
@@ -307,9 +344,20 @@ impl Sql {
     {
         let lock = self.pool.read().await;
         let pool = lock.as_ref().context("no SQL connection")?;
+        // Velta #22 diagnostics: slow pool waits / connection holds.
+        // tools::SystemTime, not std::time::Instant: Instant::now() panics
+        // on wasm32-unknown-unknown (#261).
+        let waited = SystemTime::now();
         let mut conn = pool.get(query_only).await?;
-        let res = tokio::task::block_in_place(move || function(&mut conn))?;
-        Ok(res)
+        let held = SystemTime::now();
+        let wait_ms = held.duration_since(waited).unwrap_or_default().as_millis();
+        let res = tokio::task::block_in_place(move || function(&mut conn));
+        let held_ms = SystemTime::now()
+            .duration_since(held)
+            .unwrap_or_default()
+            .as_millis();
+        note_slow_sql(query_only, wait_ms, held_ms);
+        res
     }
 
     /// Allocates a connection and calls given function, assuming it does write queries, with the
@@ -566,7 +614,13 @@ impl Sql {
     /// Setting `None` deletes the value.  On failure an error message
     /// will already have been logged.
     pub async fn set_raw_config(&self, key: &str, value: Option<&str>) -> Result<()> {
-        let mut lock = self.config_cache.write().await;
+        // Velta #22: never hold config_cache across SQL. Setters and cache
+        // fills serialize on config_mtx instead; the cache lock is only held
+        // for the in-memory insert, so cached reads never wait for SQL.
+        let _guard = self.config_mtx.lock().await;
+        // Velta #26: invalidate racing cache-miss fills before the write.
+        self.config_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(value) = value {
             self.execute(
                 "INSERT OR REPLACE INTO config (keyname, value) VALUES (?, ?)",
@@ -577,29 +631,39 @@ impl Sql {
             self.execute("DELETE FROM config WHERE keyname=?", (key,))
                 .await?;
         }
-        lock.insert(key.to_string(), value.map(|s| s.to_string()));
-        drop(lock);
+        // Velta #26 (#260): only cache when no uncache_raw_config()/import
+        // bumped config_gen while the SQL write ran — an unconditional
+        // insert could resurrect a value the invalidation just cleared and
+        // keep a stale value cached for good. Re-checked while holding the
+        // cache write lock, same pattern as the #26 read path.
+        let generation = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let mut cache = self.config_cache.write().await;
+        if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            cache.insert(key.to_string(), value.map(|s| s.to_string()));
+        }
 
         Ok(())
     }
 
     /// Get configuration options from the database.
     pub async fn get_raw_config(&self, key: &str) -> Result<Option<String>> {
-        let lock = self.config_cache.read().await;
-        let cached = lock.get(key).cloned();
-        drop(lock);
-
-        if let Some(c) = cached {
+        if let Some(c) = self.config_cache.read().await.get(key).cloned() {
             return Ok(c);
         }
 
-        let mut lock = self.config_cache.write().await;
+        // Velta #26 (#241): a cache miss takes no mutex (it queued behind a
+        // setter waiting on the write connection: uncached get_config timed
+        // out in stalls). The fill is skipped when any write bumped
+        // config_gen since the read began, so a stale value never lands.
+        let generation = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
         let value = self
             .query_get_value("SELECT value FROM config WHERE keyname=?", (key,))
             .await
             .context(format!("failed to fetch raw config: {key}"))?;
-        lock.insert(key.to_string(), value.clone());
-        drop(lock);
+        let mut cache = self.config_cache.write().await;
+        if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            cache.insert(key.to_string(), value.clone());
+        }
 
         Ok(value)
     }
@@ -607,6 +671,9 @@ impl Sql {
     /// Removes the `key`'s value from the cache.
     pub(crate) async fn uncache_raw_config(&self, key: &str) {
         let mut lock = self.config_cache.write().await;
+        // Velta #26: a racing cache-miss fill must not resurrect the entry.
+        self.config_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         lock.remove(key);
     }
 
