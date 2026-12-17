@@ -8,6 +8,7 @@
 //! The table stores both the login parameters entered by the user
 //! and configured list of connection candidates.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::Ordering;
 
@@ -16,6 +17,7 @@ use deltachat_contact_tools::{EmailAddress, addr_normalize};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+use crate::calls::UnresolvedIceServer;
 use crate::config::Config;
 use crate::context::Context;
 use crate::ensure_and_debug_assert;
@@ -663,6 +665,71 @@ pub(crate) fn transport_addrs(transaction: &rusqlite::Transaction) -> Result<Vec
     Ok(addrs)
 }
 
+/// Velta patch (#24, #189): ui-config key holding the addresses of paused
+/// transports as a JSON array. Velta-owned like `ui.velta.send_transport`
+/// (patch #11): stored verbatim, per device, not synced.
+pub const VELTA_DISABLED_TRANSPORTS_KEY: &str = "ui.velta.disabled_transports";
+
+/// Velta patch (#24, #189): lowercased addresses of paused transports.
+/// A missing or unreadable key means "nothing paused" — the paused list
+/// must never be able to take the whole profile down by being corrupt.
+pub async fn velta_disabled_transports(context: &Context) -> Result<Vec<String>> {
+    Ok(context
+        .get_ui_config(VELTA_DISABLED_TRANSPORTS_KEY)
+        .await?
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|addr| addr.trim().to_lowercase())
+        .filter(|addr| !addr.is_empty())
+        .collect())
+}
+
+/// Velta patch (#24, #189): pause (`enabled = false`) or resume a transport.
+/// Pausing keeps the transport configured: sends exclude it immediately and
+/// fetch skips it at the next IO start; stored mail and the config stay.
+/// Unknown addresses are stored verbatim and stay inert until one exists.
+pub async fn velta_set_transport_enabled(
+    context: &Context,
+    addr: &str,
+    enabled: bool,
+) -> Result<()> {
+    let addr = addr.trim().to_lowercase();
+    anyhow::ensure!(!addr.is_empty(), "empty transport address");
+    let mut disabled = velta_disabled_transports(context).await?;
+    if enabled {
+        disabled.retain(|a| a != &addr);
+    } else if !disabled.contains(&addr) {
+        disabled.push(addr);
+    }
+    let json = serde_json::to_string(&disabled)?;
+    context
+        .set_ui_config(VELTA_DISABLED_TRANSPORTS_KEY, Some(&json))
+        .await?;
+    Ok(())
+}
+
+/// Velta patch (#24, #189): `(addr, enabled)` per configured transport,
+/// in list_transports order.
+pub async fn velta_transport_states(context: &Context) -> Result<Vec<(String, bool)>> {
+    let disabled = velta_disabled_transports(context).await?;
+    let addrs: Vec<String> = context
+        .sql
+        .query_map_vec(
+            "SELECT addr FROM transports ORDER BY add_timestamp DESC, id DESC",
+            (),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    Ok(addrs
+        .into_iter()
+        .map(|addr| {
+            let enabled = !disabled.contains(&addr.to_lowercase());
+            (addr, enabled)
+        })
+        .collect())
+}
+
 /// Deletes the transport row unless it is newer than `remove_timestamp`,
 /// records the tombstone, and returns the deleted row's id.
 pub(crate) fn delete_transport_row(
@@ -694,6 +761,77 @@ pub(crate) fn delete_transport_row(
 pub(crate) async fn purge_transport_caches(context: &Context, transport_id: u32) {
     context.quota.write().await.remove(&transport_id);
     context.metadata.write().await.remove(&transport_id);
+}
+
+/// Relay capabilities of one transport, as advertised over IMAP METADATA
+/// (Velta #15).
+#[derive(Debug, Serialize)]
+pub struct TransportServerMetadata {
+    /// iroh relay URL advertised by the relay, if any.
+    pub iroh_relay: Option<String>,
+
+    /// True if the relay accepts push device tokens.
+    pub supports_push: bool,
+
+    /// True if the relay handed out TURN credentials for calls.
+    pub has_turn: bool,
+
+    /// Relay app versions, raw JSON string, if advertised.
+    pub app_versions: Option<String>,
+
+    /// IMAP METADATA `/shared/comment`.
+    pub comment: Option<String>,
+
+    /// IMAP METADATA `/shared/admin`.
+    pub admin: Option<String>,
+
+    /// IMAP IDLE (instant delivery) support; None until connected (Velta #16).
+    pub can_idle: Option<bool>,
+
+    /// IMAP COMPRESS=DEFLATE support; None until connected (Velta #16).
+    pub can_compress: Option<bool>,
+
+    /// `/shared/vendor/deltachat/maxsmtprecipients`, if advertised (Velta #16).
+    pub max_smtp_rcpt_to: Option<u32>,
+}
+
+impl Context {
+    /// Returns relay capabilities per transport, keyed by the transport's
+    /// email address. Transports the scheduler has not connected to yet are
+    /// absent from the map. Velta #15.
+    pub async fn get_server_metadata(&self) -> Result<BTreeMap<String, TransportServerMetadata>> {
+        let rows: Vec<(u32, String)> = self
+            .sql
+            .query_map_vec("SELECT id, addr FROM transports", (), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .await?;
+        let metadata = self.metadata.read().await;
+        let mut out = BTreeMap::new();
+        for (id, addr) in rows {
+            let Some(m) = metadata.get(&id) else {
+                continue;
+            };
+            out.insert(
+                addr,
+                TransportServerMetadata {
+                    iroh_relay: m.iroh_relay.as_ref().map(|url| url.to_string()),
+                    supports_push: m.supports_push,
+                    has_turn: m
+                        .ice_servers
+                        .iter()
+                        .any(|s| matches!(s, UnresolvedIceServer::Turn { .. })),
+                    app_versions: m.app_versions.clone(),
+                    comment: m.comment.clone(),
+                    admin: m.admin.clone(),
+                    can_idle: m.velta_can_idle,
+                    can_compress: m.velta_can_compress,
+                    max_smtp_rcpt_to: m.max_smtp_rcpt_to,
+                },
+            );
+        }
+        Ok(out)
+    }
 }
 
 /// Adds transport entry to the `transports` table with empty configuration.

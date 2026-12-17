@@ -10,7 +10,6 @@ use deltachat_contact_tools::{addr_cmp, sanitize_single_line};
 use serde::{Deserialize, Serialize};
 use strum::{EnumProperty, IntoEnumIterator};
 use strum_macros::{AsRefStr, Display, EnumIter, EnumString};
-use tokio::fs;
 
 use crate::blob::BlobObject;
 use crate::context::Context;
@@ -712,7 +711,7 @@ impl Context {
                             .set_raw_config(key.as_ref(), Some(blob.as_name()))
                             .await?;
                         if sync {
-                            let buf = fs::read(blob.to_abs_path()).await?;
+                            let buf = blob.read_bytes(self)?;
                             better_value = base64::engine::general_purpose::STANDARD.encode(buf);
                             value = Some(&better_value);
                         }
@@ -795,7 +794,14 @@ impl Context {
     /// eg. `ui.desktop.linux.foo`, `ui.desktop.macos.bar`, `ui.ios.foobar`.
     pub async fn set_ui_config(&self, key: &str, value: Option<&str>) -> Result<()> {
         ensure!(key.starts_with("ui."), "set_ui_config(): prefix missing.");
-        self.sql.set_raw_config(key, value).await
+        self.sql.set_raw_config(key, value).await?;
+        // #851: summaries read ui.velta.reaction_preview at fetch time.
+        // ConfigSynced.key is the Config enum, so a ui.* key cannot ride it,
+        // and ChatlistChanged only refreshes order. None = every visible row.
+        if key == "ui.velta.reaction_preview" {
+            self.emit_event(EventType::ChatlistItemChanged { chat_id: None });
+        }
+        Ok(())
     }
 
     /// Gets an ui-specific value set by set_ui_config().

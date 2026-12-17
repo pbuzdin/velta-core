@@ -2993,6 +2993,77 @@ pub async fn get_chat_msgs_ext(
     Ok(items)
 }
 
+/// Returns the newest visible message ids in chat order, bounded for polling
+/// clients that only need to reconcile the tail of a large history.
+pub async fn get_last_message_ids(
+    context: &Context,
+    chat_id: ChatId,
+    limit: u32,
+) -> Result<Vec<MsgId>> {
+    let limit = i64::from(limit.clamp(1, 1000));
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?
+                AND hidden=0
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?;",
+            (chat_id, limit),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    ids.reverse();
+    Ok(ids)
+}
+
+/// Velta patch (#684, #682): the jsonrpc `get_first_unread_message_of_chat`
+/// walked `get_chat_msgs()` newest to oldest with one `get_state()` query
+/// per message (528 ms on a 50k-message chat). Same answer, one indexed
+/// query.
+///
+/// Semantics identical to the old walk:
+/// - only visible (`hidden=0`) messages count (the `get_chat_msgs_ext()`
+///   filter);
+/// - candidates are incoming fresh/noticed messages; outgoing states are
+///   skipped — they neither count nor stop the walk;
+/// - the walk stopped at the newest seen incoming message, so candidates
+///   are the fresh/noticed messages ordered after every seen one in the
+///   message list's `(timestamp, id)` order; the oldest candidate wins.
+pub async fn get_first_unread_msg_id(context: &Context, chat_id: ChatId) -> Result<Option<MsgId>> {
+    let ids = context
+        .sql
+        .query_map_vec(
+            "SELECT m.id
+               FROM msgs m
+              WHERE m.chat_id=?
+                AND m.hidden=0
+                AND m.state IN (?, ?)
+                AND NOT EXISTS (
+                      SELECT 1
+                        FROM msgs s
+                       WHERE s.chat_id=m.chat_id
+                         AND s.hidden=0
+                         AND s.state=?
+                         AND (s.timestamp, s.id) >= (m.timestamp, m.id))
+              ORDER BY m.timestamp, m.id
+              LIMIT 1;",
+            (
+                chat_id,
+                MessageState::InFresh,
+                MessageState::InNoticed,
+                MessageState::InSeen,
+            ),
+            |row| {
+                let msg_id: MsgId = row.get(0)?;
+                Ok(msg_id)
+            },
+        )
+        .await?;
+    Ok(ids.into_iter().next())
+}
+
 /// Marks all unread messages in all chats as noticed.
 /// Ignores messages from blocked contacts, but does not ignore messages in muted chats.
 pub async fn marknoticed_all_chats(context: &Context) -> Result<()> {
@@ -4465,7 +4536,17 @@ pub(crate) async fn save_copy_in_self_talk(
 ///
 /// This is primarily intended to make existing webxdcs available to new chat members.
 pub async fn resend_msgs(context: &Context, msg_ids: &[MsgId]) -> Result<()> {
+    // Velta patch (#394): a plain retry goes back to the normal relay order.
+    for msg_id in msg_ids {
+        crate::smtp::velta_clear_bind(context, *msg_id).await?;
+    }
     resend_msgs_ext(context, msg_ids, None).await
+}
+
+/// Velta patch (#394): resend one own message bound to `addr`. An empty
+/// `addr` asks SMTP for the next relay after the one that last failed.
+pub async fn resend_msg_via(context: &Context, msg_id: MsgId, addr: &str) -> Result<()> {
+    crate::smtp::velta_resend_via(context, msg_id, addr).await
 }
 
 /// Resends given messages to a contact with fingerprint `to_fingerprint` or, if it's `None`, to
@@ -4702,6 +4783,67 @@ pub async fn add_device_msg(
     msg: Option<&mut Message>,
 ) -> Result<MsgId> {
     add_device_msg_with_importance(context, label, msg, false, time()).await
+}
+
+// Velta #14 reply-thread queries: the chat view's "N replies" chip and
+// thread overlay. Replies are messages whose mime_in_reply_to carries the
+// quoted message's rfc724_mid (set by Message::set_quote). Every message
+// carries In-Reply-To (the chat's latest message), so only rows with a quote
+// param (`q`) that are not forwards (`a`) count; incoming headers keep their
+// <angle brackets>, hence the TRIM. Hidden rows (send_edit_request's own
+// copy quotes the original) are not replies. Scoped to the chat on both sides so
+// cross-chat Message-ID collisions cannot bleed in.
+/// Returns the ids of the messages in `chat_id` that quote `message_id`
+/// (its replies), oldest first. Forwards are not counted as replies.
+pub async fn get_reply_ids(
+    context: &Context,
+    chat_id: ChatId,
+    message_id: MsgId,
+) -> Result<Vec<MsgId>> {
+    let Some(rfc724_mid) = context
+        .sql
+        .query_get_value::<String>("SELECT rfc724_mid FROM msgs WHERE id=?", (message_id,))
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    context
+        .sql
+        .query_map_vec(
+            "SELECT id FROM msgs replies \
+             WHERE chat_id=? AND TRIM(mime_in_reply_to, '<> ')=? AND (char(10) || replies.param) GLOB '*' || char(10) || 'q=*' \
+             AND (char(10) || replies.param) NOT GLOB '*' || char(10) || 'a=*' AND replies.hidden=0 \
+             ORDER BY timestamp, id",
+            (chat_id, rfc724_mid),
+            |row| {
+                let id: MsgId = row.get(0)?;
+                Ok(id)
+            },
+        )
+        .await
+}
+
+/// Returns `(quoted message id, reply count)` for every message in `chat_id`
+/// that has at least one reply (a quoting, non-forwarded message in the same chat).
+pub async fn get_reply_counts(context: &Context, chat_id: ChatId) -> Result<Vec<(MsgId, u32)>> {
+    context
+        .sql
+        .query_map_vec(
+            "SELECT quoted.id, COUNT(replies.id) \
+             FROM msgs replies \
+             CROSS JOIN msgs quoted ON quoted.rfc724_mid = TRIM(replies.mime_in_reply_to, '<> ') \
+             WHERE replies.chat_id=? AND +quoted.chat_id=? AND (char(10) || replies.param) GLOB '*' || char(10) || 'q=*' \
+             AND (char(10) || replies.param) NOT GLOB '*' || char(10) || 'a=*' AND replies.hidden=0 \
+             AND replies.mime_in_reply_to IS NOT NULL AND replies.mime_in_reply_to != '' \
+             GROUP BY quoted.id",
+            (chat_id, chat_id),
+            |row| {
+                let id: MsgId = row.get(0)?;
+                let n: u32 = row.get(1)?;
+                Ok((id, n))
+            },
+        )
+        .await
 }
 
 /// Returns true if device message with a given label was ever added to the device chat.

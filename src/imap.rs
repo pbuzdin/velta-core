@@ -124,6 +124,10 @@ pub(crate) struct Imap {
     /// The background fetch is cancelled once messages are fetched from one of the transports,
     /// so that the other transports fetch nothing.
     pub(crate) background_fetch_stop_token: Option<CancellationToken>,
+
+    /// Velta patch (#479): per-folder newest-first backlog cursor, in memory
+    /// only (see `plan_batch`).
+    pub(crate) newest_first: std::collections::BTreeMap<String, NewestFirst>,
 }
 
 #[derive(Debug, Default)]
@@ -162,6 +166,14 @@ pub(crate) struct ServerMetadata {
     /// App versions, as raw JSON string.
     /// Consumed by get_app_versions().
     pub app_versions: Option<String>,
+
+    /// Velta #16: IMAP IDLE capability seen on the last connection;
+    /// None until the transport has connected.
+    pub velta_can_idle: Option<bool>,
+
+    /// Velta #16: IMAP COMPRESS=DEFLATE capability seen on the last
+    /// connection; None until the transport has connected.
+    pub velta_can_compress: Option<bool>,
 }
 
 struct UidGrouper<T: Iterator<Item = (i64, u32, String)>> {
@@ -260,6 +272,7 @@ impl Imap {
             resync_request_sender,
             resync_request_receiver,
             background_fetch_stop_token: None,
+            newest_first: Default::default(),
         })
     }
 
@@ -529,11 +542,21 @@ impl Imap {
         }
 
         let mut read_cnt = 0;
+        // VELTA-SYNC-TIMING (#478). SystemTime, not Instant: Instant::now() panics on wasm32 (#331).
+        let velta_fetch_started = crate::tools::SystemTime::now();
         loop {
             let (n, fetch_more) =
                 Box::pin(self.fetch_new_msg_batch(context, session, folder)).await?;
             read_cnt += n;
             if !fetch_more {
+                info!(
+                    context,
+                    "VELTA-SYNC-TIMING {transport_id} {folder}: {read_cnt} messages in {:.2}s",
+                    crate::tools::SystemTime::now()
+                        .duration_since(velta_fetch_started)
+                        .unwrap_or_default()
+                        .as_secs_f64()
+                );
                 return Ok(read_cnt > 0);
             }
         }
@@ -556,10 +579,32 @@ impl Imap {
         );
 
         let uids_to_prefetch = 500;
-        let msgs = session
-            .prefetch(old_uid_next, uids_to_prefetch)
-            .await
-            .context("prefetch")?;
+        // Velta patch (#479): newest-first backlog window, see `plan_batch`.
+        // The "Sync latest messages first" switch turns it off: the old
+        // oldest-first batches, cursor dropped.
+        let velta_newest_first = velta_newest_first_enabled(context).await?;
+        if !velta_newest_first {
+            self.newest_first.remove(folder);
+        }
+        let velta_plan = plan_batch_for_mode(
+            velta_newest_first,
+            self.newest_first.get(folder).copied(),
+            uid_validity,
+            old_uid_next,
+            session
+                .selected_mailbox
+                .as_ref()
+                .and_then(|m| m.uid_next)
+                .unwrap_or_default(),
+            uids_to_prefetch,
+        );
+        let msgs = match velta_plan {
+            BatchPlan::Ascending => session.prefetch(old_uid_next, uids_to_prefetch).await,
+            BatchPlan::Walk { start, end, .. } => {
+                session.prefetch_set(format!("{start}:{end}")).await
+            }
+        }
+        .context("prefetch")?;
         let read_cnt = msgs.len();
         let _fetch_msgs_lock_guard = context.fetch_msgs_mutex.lock().await;
         if let Some(stop_token) = &self.background_fetch_stop_token {
@@ -589,7 +634,11 @@ impl Imap {
         let bcc_self = context.get_config_bool(Config::BccSelf).await?;
 
         // Store the info about IMAP messages in the database.
-        for (uid, ref fetch_response) in msgs {
+        // Velta patch (#480): the first pass parses the responses and collects
+        // the `imap` rows, which are written in one transaction below.
+        let mut imap_rows: Vec<ImapRow> = Vec::new();
+        let mut velta_entries = Vec::new();
+        for &(uid, ref fetch_response) in &msgs {
             let headers = match get_fetch_headers(fetch_response) {
                 Ok(headers) => headers,
                 Err(err) => {
@@ -631,25 +680,21 @@ impl Imap {
 
             let target = if delete { "" } else { folder };
 
-            context
-                .sql
-                .execute(
-                    "INSERT INTO imap (transport_id, rfc724_mid, folder, uid, uidvalidity, target)
-                       VALUES         (?,            ?,          ?,      ?,   ?,           ?)
-                       ON CONFLICT(transport_id, folder, uid, uidvalidity)
-                       DO UPDATE SET rfc724_mid=excluded.rfc724_mid,
-                                     target=excluded.target",
-                    (
-                        self.transport_id,
-                        &message_id,
-                        &folder,
-                        uid,
-                        uid_validity,
-                        target,
-                    ),
-                )
-                .await?;
+            imap_rows.push(ImapRow {
+                transport_id: self.transport_id,
+                rfc724_mid: message_id.clone(),
+                folder: folder.to_string(),
+                uid,
+                uidvalidity: uid_validity,
+                target: target.to_string(),
+            });
+            velta_entries.push((uid, fetch_response, headers, message_id, size, delete));
+        }
 
+        // Velta patch (#480): one transaction instead of one autocommit per message.
+        insert_imap_rows(context, &imap_rows).await?;
+
+        for (uid, fetch_response, headers, message_id, size, delete) in velta_entries {
             if !delete
                 && prefetch_should_download(context, &headers, &message_id, fetch_response.flags())
                     .await
@@ -717,22 +762,37 @@ impl Imap {
             largest_uid_fetched
         };
 
+        // Velta #480: more than one message → hold per-message events on this
+        // task only. One message keeps the live append and the notification.
+        // The guard outlives the scope, so a cancelled fetch flushes too.
+        let velta_batch = (uids_fetch.len() > 1).then(|| context.velta_fetch_batch());
+        let _velta_flush = velta_batch
+            .clone()
+            .map(|batch| VeltaFetchCoalesce { context, batch });
         let actually_download_messages_future = async {
-            session
-                .fetch_many_msgs(
-                    context,
-                    folder,
-                    uids_fetch,
-                    &uid_message_ids,
-                    sender,
-                    &_fetch_msgs_lock_guard,
-                )
-                .await
-                .context("fetch_many_msgs")
+            let fetch = session.fetch_many_msgs(
+                context,
+                folder,
+                uids_fetch,
+                &uid_message_ids,
+                sender,
+                &_fetch_msgs_lock_guard,
+            );
+            let res = if let Some(batch) = &velta_batch {
+                context.velta_scope_fetch_batch(batch.clone(), fetch).await
+            } else {
+                fetch.await
+            };
+            res.context("fetch_many_msgs")
         };
 
         let (largest_uid_fetched, fetch_res) =
             tokio::join!(update_uids_future, actually_download_messages_future);
+        // Velta #480: flush before IncomingMsgBunch, the order the clients
+        // already handle. The guard's own flush after this is a no-op.
+        if let Some(batch) = &velta_batch {
+            context.velta_flush_coalesced_events(batch);
+        }
 
         // Advance uid_next to the largest fetched UID plus 1.
         //
@@ -750,6 +810,35 @@ impl Imap {
             new_uid_next = max(new_uid_next, largest_uid_skipped.unwrap_or(0) + 1);
 
             prefetch_uid_next < mailbox_uid_next
+        };
+        // Velta patch (#479): a newest-first window must not move the persisted
+        // watermark; only the batch that reaches it does (see `finish_walk_batch`).
+        let fetch_more = if let BatchPlan::Walk {
+            next,
+            done_uid_next,
+            ..
+        } = velta_plan
+        {
+            let (velta_update, velta_uid_next, velta_more) = finish_walk_batch(
+                next,
+                done_uid_next,
+                fetch_res.is_ok(),
+                old_uid_next,
+                mailbox_uid_next,
+            );
+            match velta_update {
+                CursorUpdate::Keep => {}
+                CursorUpdate::Set(cursor) => {
+                    self.newest_first.insert(folder.to_string(), cursor);
+                }
+                CursorUpdate::Clear => {
+                    self.newest_first.remove(folder);
+                }
+            }
+            new_uid_next = velta_uid_next;
+            velta_more
+        } else {
+            fetch_more
         };
         if new_uid_next > old_uid_next {
             set_uid_next(context, self.transport_id, folder, new_uid_next).await?;
@@ -793,6 +882,193 @@ impl Imap {
 
         Ok((read_cnt, fetch_more))
     }
+}
+
+/// Velta patch (#479): newest-first backlog walk, see VENDORISSUES.MD #479.
+///
+/// `old_uid_next` is the persisted watermark: every UID below it is
+/// processed. While it trails the mailbox by more than one batch, the newest
+/// window is fetched first and older windows follow down to the watermark.
+/// The watermark itself only moves when the walk is finished, so the cursor
+/// can live in memory: after a restart the walk simply starts over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewestFirst {
+    /// UIDVALIDITY the cursor belongs to; another value discards it.
+    uidvalidity: u32,
+    /// Highest UID covered by the first (newest) window.
+    hi: u32,
+    /// Upper bound, inclusive, of the next older window still to fetch.
+    end: u32,
+}
+
+/// What `fetch_new_msg_batch` fetches next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchPlan {
+    /// Upstream behaviour: one batch of UIDs ascending from the watermark.
+    Ascending,
+    /// Fetch the UIDs `start..=end`. `next` is the cursor to keep once the
+    /// batch succeeded; `None` means this window reaches the watermark, so
+    /// the walk is over and the watermark may move to `done_uid_next`.
+    Walk {
+        start: u32,
+        end: u32,
+        next: Option<NewestFirst>,
+        done_uid_next: u32,
+    },
+}
+
+/// How a finished newest-first batch changes the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorUpdate {
+    Keep,
+    Set(NewestFirst),
+    Clear,
+}
+
+/// Velta patch (#479): ui config key of the "Sync latest messages first"
+/// switch. Unset or anything but "0" means on.
+pub(crate) const VELTA_NEWEST_FIRST_KEY: &str = "ui.velta.fetch_newest_first";
+
+/// Velta patch (#479): whether the backlog is fetched newest-first.
+pub(crate) async fn velta_newest_first_enabled(context: &Context) -> Result<bool> {
+    Ok(context
+        .get_ui_config(VELTA_NEWEST_FIRST_KEY)
+        .await?
+        .as_deref()
+        != Some("0"))
+}
+
+/// Velta patch (#479): `plan_batch`, or upstream's ascending batch when the
+/// switch is off.
+pub(crate) fn plan_batch_for_mode(
+    newest_first: bool,
+    cursor: Option<NewestFirst>,
+    uidvalidity: u32,
+    old_uid_next: u32,
+    mailbox_uid_next: u32,
+    batch: u32,
+) -> BatchPlan {
+    if !newest_first {
+        return BatchPlan::Ascending;
+    }
+    plan_batch(cursor, uidvalidity, old_uid_next, mailbox_uid_next, batch)
+}
+
+pub(crate) fn plan_batch(
+    cursor: Option<NewestFirst>,
+    uidvalidity: u32,
+    old_uid_next: u32,
+    mailbox_uid_next: u32,
+    batch: u32,
+) -> BatchPlan {
+    // UIDs start at 1; "0:0" is not a valid set.
+    let lo = old_uid_next.max(1);
+    let cursor =
+        cursor.filter(|c| c.uidvalidity == uidvalidity && c.end >= lo && c.hi < mailbox_uid_next);
+    let (end, hi) = match cursor {
+        Some(c) => (c.end, c.hi),
+        None => {
+            // A backlog of at most one batch is fetched exactly like upstream.
+            if mailbox_uid_next.saturating_sub(lo) <= batch {
+                return BatchPlan::Ascending;
+            }
+            let hi = mailbox_uid_next.saturating_sub(1);
+            (hi, hi)
+        }
+    };
+    let start = lo.max(end.saturating_sub(batch.saturating_sub(1)));
+    let next = (start > lo).then(|| NewestFirst {
+        uidvalidity,
+        hi,
+        end: start.saturating_sub(1),
+    });
+    BatchPlan::Walk {
+        start,
+        end,
+        next,
+        done_uid_next: hi.saturating_add(1),
+    }
+}
+
+/// Outcome of a newest-first batch: the cursor change, the watermark to
+/// persist (never above `old_uid_next` until the walk is done) and whether
+/// another batch should follow.
+pub(crate) fn finish_walk_batch(
+    next: Option<NewestFirst>,
+    done_uid_next: u32,
+    fetched_ok: bool,
+    old_uid_next: u32,
+    mailbox_uid_next: u32,
+) -> (CursorUpdate, u32, bool) {
+    if !fetched_ok {
+        // The same window is fetched again.
+        return (CursorUpdate::Keep, old_uid_next, false);
+    }
+    match next {
+        Some(next) => (CursorUpdate::Set(next), old_uid_next, true),
+        None => (
+            CursorUpdate::Clear,
+            done_uid_next,
+            done_uid_next < mailbox_uid_next,
+        ),
+    }
+}
+
+/// Velta #480: flushes a fetch batch's held events when it goes out of scope:
+/// on return, on error, or when the fetch is cancelled. It lives in the
+/// caller, outside the task-local scope, so Drop can always reach the batch.
+struct VeltaFetchCoalesce<'a> {
+    context: &'a Context,
+    batch: std::sync::Arc<crate::context::VeltaFetchBatch>,
+}
+
+impl Drop for VeltaFetchCoalesce<'_> {
+    fn drop(&mut self) {
+        self.context.velta_flush_coalesced_events(&self.batch);
+    }
+}
+
+/// Velta patch (#480): one `imap` row of a prefetched batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImapRow {
+    pub(crate) transport_id: u32,
+    pub(crate) rfc724_mid: String,
+    pub(crate) folder: String,
+    pub(crate) uid: u32,
+    pub(crate) uidvalidity: u32,
+    pub(crate) target: String,
+}
+
+/// Velta patch (#480): writes the `imap` rows of a prefetch batch in one
+/// transaction, with the same upsert the per-message insert used.
+pub(crate) async fn insert_imap_rows(context: &Context, rows: &[ImapRow]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    context
+        .sql
+        .transaction(|t| {
+            let mut stmt = t.prepare(
+                "INSERT INTO imap (transport_id, rfc724_mid, folder, uid, uidvalidity, target)
+                   VALUES         (?,            ?,          ?,      ?,   ?,           ?)
+                   ON CONFLICT(transport_id, folder, uid, uidvalidity)
+                   DO UPDATE SET rfc724_mid=excluded.rfc724_mid,
+                                 target=excluded.target",
+            )?;
+            for row in rows {
+                stmt.execute((
+                    row.transport_id,
+                    &row.rfc724_mid,
+                    &row.folder,
+                    row.uid,
+                    row.uidvalidity,
+                    &row.target,
+                ))
+                .context("INSERT imap row")?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 impl Session {
@@ -1209,13 +1485,28 @@ impl Session {
     /// metadata.
     #[expect(clippy::arithmetic_side_effects)]
     pub(crate) async fn update_metadata(&mut self, context: &Context) -> Result<()> {
-        let mut lock = context.metadata.write().await;
         let transport_id = self.transport_id();
+        // Velta #16: capabilities of this session, recorded below.
+        let velta_caps = (
+            Some(self.capabilities.can_idle),
+            Some(self.capabilities.can_compress),
+        );
 
-        if !self.can_metadata() {
-            lock.entry(transport_id).or_default();
-        }
-        if let Some(old_metadata) = lock.get_mut(&transport_id) {
+        // Velta #25 (#241): never hold `context.metadata` across IMAP
+        // METADATA or TURN DNS work (a dead proxy held it for 30 s and
+        // get_server_metadata / ice_servers froze). Short lock to read the
+        // state, network unlocked, short lock to store the result.
+        let velta_known_expiry = {
+            let mut lock = context.metadata.write().await;
+            if !self.can_metadata() {
+                lock.entry(transport_id).or_default();
+            }
+            lock.get_mut(&transport_id).map(|old_metadata| {
+                (old_metadata.velta_can_idle, old_metadata.velta_can_compress) = velta_caps;
+                old_metadata.ice_servers_expiration_timestamp
+            })
+        };
+        if let Some(velta_expiry) = velta_known_expiry {
             let now = time();
 
             // Refresh TURN server credentials if they expire in 12 hours.
@@ -1223,10 +1514,13 @@ impl Session {
             // Moreover, Take the chance to update `app_versions` as well.
             // As best effort, even checking every some days is good enough -
             // and saves one additional time get get_metadata() call.
-            if now + 3600 * 12 < old_metadata.ice_servers_expiration_timestamp {
+            if now + 3600 * 12 < velta_expiry {
                 return Ok(());
             }
 
+            // Velta #25: results gathered unlocked, stored below.
+            let mut velta_turn = None;
+            let mut velta_app_versions = None;
             let mut got_turn_server = false;
             if self.can_metadata() {
                 info!(context, "ICE servers expired, requesting new credentials.");
@@ -1245,8 +1539,7 @@ impl Session {
                     {
                         match create_ice_servers_from_metadata(&value).await {
                             Ok((parsed_timestamp, parsed_ice_servers)) => {
-                                old_metadata.ice_servers_expiration_timestamp = parsed_timestamp;
-                                old_metadata.ice_servers = parsed_ice_servers;
+                                velta_turn = Some((parsed_timestamp, parsed_ice_servers));
                                 got_turn_server = true;
                             }
                             Err(err) => {
@@ -1254,15 +1547,25 @@ impl Session {
                             }
                         }
                     } else if m.entry == "/shared/vendor/deltachat/appversions" {
-                        old_metadata.app_versions = m.value;
+                        velta_app_versions = Some(m.value);
                     }
                 }
             }
             if !got_turn_server {
                 info!(context, "Will use fallback ICE servers.");
                 // Set expiration timestamp 7 days in the future so we don't request it again.
-                old_metadata.ice_servers_expiration_timestamp = time() + 3600 * 24 * 7;
-                old_metadata.ice_servers = create_fallback_ice_servers();
+                velta_turn = Some((time() + 3600 * 24 * 7, create_fallback_ice_servers()));
+            }
+            // Velta #25: store under a short lock (no await inside).
+            let mut lock = context.metadata.write().await;
+            if let Some(old_metadata) = lock.get_mut(&transport_id) {
+                if let Some(app_versions) = velta_app_versions {
+                    old_metadata.app_versions = app_versions;
+                }
+                if let Some((expiry, ice_servers)) = velta_turn {
+                    old_metadata.ice_servers_expiration_timestamp = expiry;
+                    old_metadata.ice_servers = ice_servers;
+                }
             }
             return Ok(());
         }
@@ -1350,7 +1653,8 @@ impl Session {
             create_fallback_ice_servers()
         };
 
-        lock.insert(
+        // Velta #25: the first fetch also stores under a short lock.
+        context.metadata.write().await.insert(
             transport_id,
             ServerMetadata {
                 comment,
@@ -1361,6 +1665,8 @@ impl Session {
                 ice_servers,
                 ice_servers_expiration_timestamp,
                 app_versions,
+                velta_can_idle: velta_caps.0,
+                velta_can_compress: velta_caps.1,
             },
         );
         Ok(())
@@ -1368,23 +1674,51 @@ impl Session {
 
     /// Stores device token into /private/devicetoken IMAP METADATA of the Inbox.
     pub(crate) async fn register_token(&mut self, context: &Context) -> Result<()> {
-        // `update_metadata` ran before and computed `supports_push`.
-        if self.push_token_registered
-            || !context
-                .metadata
-                .read()
-                .await
-                .get(&self.transport_id())
-                .is_some_and(|metadata| metadata.supports_push)
-        {
+        let update = context.push_subscriber.update();
+        if self.push_token_revision == Some(update.revision) {
             return Ok(());
         }
 
-        let Some(device_token) = context.push_subscriber.device_token() else {
+        let transport_id = self.transport_id();
+        if update.clear_requested {
+            if !self.capabilities.can_metadata {
+                warn!(
+                    context,
+                    "Transport {transport_id}: Cannot delete push device token: server does not support IMAP METADATA."
+                );
+                self.push_token_revision = Some(update.revision);
+                return Ok(());
+            }
+
+            self.push_token_revision = Some(update.revision);
+            let command = "SETMETADATA \"INBOX\" (/private/devicetoken NIL)";
+            if let Err(err) = self.run_command_and_check_ok(command).await {
+                warn!(
+                    context,
+                    "Transport {transport_id}: Failed to delete device token: {err:#}."
+                );
+            } else {
+                info!(
+                    context,
+                    "Transport {transport_id}: Push device token deleted."
+                );
+            }
+            return Ok(());
+        }
+
+        let Some(device_token) = update.device_token else {
             return Ok(());
         };
-
-        let transport_id = self.transport_id();
+        // `update_metadata` ran before and computed `supports_push`.
+        if !context
+            .metadata
+            .read()
+            .await
+            .get(&self.transport_id())
+            .is_some_and(|metadata| metadata.supports_push)
+        {
+            return Ok(());
+        }
 
         info!(
             context,
@@ -1418,9 +1752,8 @@ impl Session {
             }
         };
 
-        // If the token cannot be stored we must not retry
-        // on every IMAP loop iteration / register_token invocation.
-        self.push_token_registered = true;
+        // Velta #225: do not retry this push update on this connection.
+        self.push_token_revision = Some(update.revision);
 
         // The token is sent as an IMAP quoted string
         // (<https://www.rfc-editor.org/rfc/rfc3501#section-4.3>),
@@ -1451,10 +1784,37 @@ impl Session {
                 context,
                 "Transport {transport_id}: Failed to store device token: {err:#}."
             );
+            // Velta patch (#13, re-apply on core upgrades): surface the
+            // per-relay push availability to the UI (the Diagnostics chat
+            // shows Info/Warning events): a relay that rejects the token
+            // means no push wake-ups for that account.
+            // Velta #110: name the relay (addr) so the Relays modal can mark
+            // it "(U)" — list_transports carries no transport ids.
+            let addr = velta_transport_addr(context, transport_id).await;
+            context.emit_event(EventType::Warning(format!(
+                "Transport {transport_id} ({addr}): relay did not accept the push token ({err:#}) — no push notifications for this relay"
+            )));
+        } else {
+            let addr = velta_transport_addr(context, transport_id).await;
+            context.emit_event(EventType::Info(format!(
+                "Transport {transport_id} ({addr}): push notifications registered — the relay will wake the app on new mail"
+            )));
         }
 
         Ok(())
     }
+}
+
+/// Velta patch (#13/#110): the relay address of a transport id, for the
+/// push-registration events (empty when unknown).
+async fn velta_transport_addr(context: &Context, transport_id: u32) -> String {
+    context
+        .sql
+        .query_get_value::<String>("SELECT addr FROM transports WHERE id=?", (transport_id,))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 impl Session {

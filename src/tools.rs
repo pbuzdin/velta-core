@@ -298,6 +298,25 @@ pub(crate) fn validate_id(s: &str) -> bool {
     s.chars().all(|c| alphabet.contains(c)) && s.len() > 10 && s.len() <= 32
 }
 
+/// Returns true if given string is a valid group ID.
+///
+/// Accepts both:
+/// - regular group IDs generated with `create_id()` and admin group IDs
+pub(crate) fn validate_group_id(s: &str) -> bool {
+    if validate_id(s) {
+        return true;
+    }
+    // Admin group grpid: FINGERPRINT<SEPARATOR>base_grpid
+    if let Some((fpr, base_id)) = s.split_once(':') {
+        // Velta #19: a real (v4 or v6) fingerprint, never empty.
+        matches!(fpr.len(), 40 | 64)
+            && fpr.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F'))
+            && validate_id(base_id)
+    } else {
+        false
+    }
+}
+
 pub(crate) fn validate_broadcast_secret(s: &str) -> bool {
     let alphabet = base64::alphabet::URL_SAFE.as_str();
     s.chars().all(|c| alphabet.contains(c)) && s.len() >= 43 && s.len() <= 100
@@ -347,8 +366,7 @@ pub(crate) fn get_abs_path(context: &Context, path: &Path) -> PathBuf {
 
 pub(crate) async fn get_filebytes(context: &Context, path: &Path) -> Result<u64> {
     let path_abs = get_abs_path(context, path);
-    let meta = fs::metadata(&path_abs).await?;
-    Ok(meta.len())
+    Ok(crate::blob::open_blob(context, &path_abs)?.len())
 }
 
 pub(crate) async fn delete_file(context: &Context, path: &Path) -> Result<()> {
@@ -459,11 +477,30 @@ pub(crate) async fn create_folder(context: &Context, path: &Path) -> Result<(), 
     }
 }
 
+/// Write a the given content to provided file path.
+pub(crate) async fn write_file(
+    context: &Context,
+    path: &Path,
+    buf: &[u8],
+) -> Result<(), io::Error> {
+    let path_abs = get_abs_path(context, path);
+    fs::write(&path_abs, buf).await.map_err(|err| {
+        warn!(
+            context,
+            "Cannot write {} bytes to \"{}\": {}",
+            buf.len(),
+            path.display(),
+            err
+        );
+        err
+    })
+}
+
 /// Reads the file and returns its context as a byte vector.
 pub async fn read_file(context: &Context, path: &Path) -> Result<Vec<u8>> {
     let path_abs = get_abs_path(context, path);
 
-    match fs::read(&path_abs).await {
+    match crate::blob::open_blob(context, &path_abs).and_then(|reader| reader.read_all()) {
         Ok(bytes) => Ok(bytes),
         Err(err) => {
             warn!(
@@ -472,7 +509,7 @@ pub async fn read_file(context: &Context, path: &Path) -> Result<Vec<u8>> {
                 path.display(),
                 err
             );
-            Err(err.into())
+            Err(err) // no .into(): read_all() already yields anyhow::Error (clippy::useless_conversion)
         }
     }
 }

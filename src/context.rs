@@ -13,6 +13,7 @@ use async_channel::{self as channel, Receiver, Sender};
 use ratelimit::Ratelimit;
 use tokio::sync::{Mutex, Notify, RwLock};
 
+use crate::attachment::AttachmentKey;
 use crate::chat::{self, ChatId, get_chat_cnt};
 use crate::config::Config;
 use crate::constants::{self, DC_VERSION_STR};
@@ -34,6 +35,22 @@ use crate::transport::ConfiguredLoginParam;
 use crate::{chatlist_events, stats};
 
 pub use crate::scheduler::connectivity::Connectivity;
+
+/// Velta #480: events held for one multi-message IMAP fetch. A task-local
+/// slot points at it while the fetch runs and the caller keeps a second
+/// handle, so a fetch that is cancelled still flushes. Not process-wide: a
+/// send that finishes on another task emits while the backlog is applied.
+#[derive(Default)]
+pub(crate) struct VeltaFetchBatch {
+    hold: std::sync::atomic::AtomicBool,
+    any: std::sync::atomic::AtomicBool,
+    /// Last fresh message of each chat in the batch.
+    fresh: std::sync::Mutex<BTreeMap<u32, u32>>,
+}
+
+tokio::task_local! {
+    static VELTA_FETCH_BATCH: std::sync::Arc<VeltaFetchBatch>;
+}
 
 /// Builder for the [`Context`].
 ///
@@ -223,6 +240,8 @@ impl WeakContext {
 pub struct InnerContext {
     /// Blob directory path
     pub(crate) blobdir: PathBuf,
+    pub(crate) attachment_key: parking_lot::RwLock<Option<AttachmentKey>>,
+    pub(crate) attachment_migration: Mutex<()>,
     pub(crate) sql: Sql,
     /// The global "ongoing" process state.
     ///
@@ -404,6 +423,10 @@ impl Context {
         Ok(context)
     }
 
+    pub(crate) fn attachment_key(&self) -> Option<AttachmentKey> {
+        self.attachment_key.read().clone()
+    }
+
     /// Returns a weak reference to this [`Context`].
     pub(crate) fn get_weak_context(&self) -> WeakContext {
         WeakContext {
@@ -421,7 +444,17 @@ impl Context {
     pub async fn open(&self, passphrase: String) -> Result<bool> {
         if self.sql.check_passphrase(passphrase.clone()).await? {
             let encrypted = !passphrase.is_empty();
-            self.sql.open(self, passphrase).await?;
+            self.sql.open(self, passphrase.clone()).await?;
+            let key = AttachmentKey::from_db_key(&passphrase)?;
+            *self.attachment_key.write() = key;
+            if self.attachment_key.read().is_some() {
+                let context = self.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = crate::blob::migrate_plaintext_blobs(&context).await {
+                        warn!(context, "Attachment migration failed: {err:#}.");
+                    }
+                });
+            }
             if encrypted {
                 let mut msg = Message::new_text(
                     "⚠️ This profile uses experimental database encryption \
@@ -453,7 +486,16 @@ impl Context {
     /// Changes encrypted database passphrase.
     /// Deprecated 2025-11, see [`ContextBuilder::with_password()`] for reasoning.
     pub async fn change_passphrase(&self, passphrase: String) -> Result<()> {
-        self.sql.change_passphrase(passphrase).await?;
+        self.sql.change_passphrase(passphrase.clone()).await?;
+        // Velta #22 (#260): the attachment key is derived from the DB key,
+        // so a passphrase change must re-derive it — the stale pre-change
+        // key would encrypt new blobs in a way the next restart (which
+        // derives from the new key) cannot open. shortcut: blobs written
+        // under the previous passphrase key are not re-wrapped yet; a
+        // caller of change_passphrase (none today: the jsonrpc API does not
+        // expose it) must ship the re-wrap migration with its feature.
+        let key = AttachmentKey::from_db_key(&passphrase)?;
+        *self.attachment_key.write() = key;
         Ok(())
     }
 
@@ -493,6 +535,8 @@ impl Context {
         let inner = InnerContext {
             id,
             blobdir,
+            attachment_key: parking_lot::RwLock::new(None),
+            attachment_migration: Mutex::new(()),
             running_state: RwLock::new(Default::default()),
             sql: Sql::new(dbfile),
             background_task_mutex: Mutex::new(()),
@@ -612,7 +656,35 @@ impl Context {
         if self.scheduler.is_running().await {
             self.scheduler.interrupt_inbox_idle().await;
             let include_smtp = false;
-            self.wait_for_work_done(include_smtp).await;
+            // Velta patch (#12, #42/#25 P8, re-apply on core upgrades): bound
+            // the wait. After the interrupt, the fetch runs on the existing
+            // session; if that socket died quietly (NAT timeout, Doze
+            // freezer), the read blocks for up to `crate::net::TIMEOUT`
+            // before erroring, so a push wake-up would wait out the stale
+            // connection instead of delivering. If the fetch does not finish
+            // quickly, restart IO so the wake-up reconnects on fresh sockets.
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.wait_for_work_done(include_smtp),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    self,
+                    "background_fetch: work not done within 10s, restarting IO to drop a stale connection."
+                );
+                // Velta #165: run the restart in its own task. The caller
+                // (Accounts::background_fetch) wraps this in a timeout, and a
+                // restart dropped between stop and start left IO stopped
+                // until the user restarted core by hand; maybe_network is
+                // a no-op on a stopped scheduler.
+                let ctx = self.clone();
+                tokio::spawn(async move { ctx.restart_io_if_running().await })
+                    .await
+                    .ok();
+                self.wait_for_work_done(include_smtp).await;
+            }
         } else {
             self.scheduler.background_fetch_any(self).await?;
         }
@@ -652,8 +724,72 @@ impl Context {
         });
     }
 
+    /// Velta #480: true only on the task inside [`Context::velta_scope_fetch_batch`]
+    /// while it holds. Other tasks (a send finishing during the backlog) keep
+    /// their events.
+    pub(crate) fn velta_events_held(&self) -> bool {
+        VELTA_FETCH_BATCH
+            .try_with(|batch| {
+                if batch.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                    batch.any.store(true, std::sync::atomic::Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    /// Velta #480: remember the last fresh message of its chat while events
+    /// are held.
+    pub(crate) fn velta_note_incoming(&self, chat: u32, msg: u32) {
+        let _ = VELTA_FETCH_BATCH.try_with(|batch| {
+            batch
+                .fresh
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(chat, msg);
+        });
+    }
+
+    /// Velta #480: a batch that holds events until its first flush.
+    pub(crate) fn velta_fetch_batch(&self) -> std::sync::Arc<VeltaFetchBatch> {
+        std::sync::Arc::new(VeltaFetchBatch {
+            hold: std::sync::atomic::AtomicBool::new(true),
+            ..Default::default()
+        })
+    }
+
+    /// Velta #480: run `fut` on this task with per-message events held.
+    pub(crate) async fn velta_scope_fetch_batch<F: std::future::Future>(
+        &self,
+        batch: std::sync::Arc<VeltaFetchBatch>,
+        fut: F,
+    ) -> F::Output {
+        VELTA_FETCH_BATCH.scope(batch, fut).await
+    }
+
+    /// Velta #480: end of a multi-message fetch. One chat-list reload, then
+    /// the last fresh IncomingMsg of each chat: clients notify per chat, so a
+    /// burst that spans several chats must still notify every one of them.
+    /// A second flush emits nothing.
+    pub(crate) fn velta_flush_coalesced_events(&self, batch: &VeltaFetchBatch) {
+        batch.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !batch.any.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let fresh = std::mem::take(&mut *batch.fresh.lock().unwrap_or_else(|err| err.into_inner()));
+        self.emit_event(EventType::ChatlistItemChanged { chat_id: None });
+        for (chat, msg) in fresh {
+            self.emit_incoming_msg(ChatId::new(chat), MsgId::new(msg));
+        }
+    }
+
     /// Emits a generic MsgsChanged event (without chat or message id)
     pub fn emit_msgs_changed_without_ids(&self) {
+        if self.velta_events_held() {
+            return;
+        }
         self.emit_event(EventType::MsgsChanged {
             chat_id: ChatId::new(0),
             msg_id: MsgId::new(0),
@@ -666,6 +802,9 @@ impl Context {
     /// or [`Self::emit_msgs_changed_without_msg_id`] should be used
     /// instead of this function.
     pub fn emit_msgs_changed(&self, chat_id: ChatId, msg_id: MsgId) {
+        if self.velta_events_held() {
+            return;
+        }
         logged_debug_assert!(
             self,
             !chat_id.is_unset(),
@@ -684,6 +823,9 @@ impl Context {
 
     /// Emits a MsgsChanged event with specified chat and without message id.
     pub fn emit_msgs_changed_without_msg_id(&self, chat_id: ChatId) {
+        if self.velta_events_held() {
+            return;
+        }
         logged_debug_assert!(
             self,
             !chat_id.is_unset(),
@@ -702,6 +844,10 @@ impl Context {
     pub fn emit_incoming_msg(&self, chat_id: ChatId, msg_id: MsgId) {
         debug_assert!(!chat_id.is_unset());
         debug_assert!(!msg_id.is_unset());
+        if self.velta_events_held() {
+            self.velta_note_incoming(chat_id.to_u32(), msg_id.to_u32());
+            return;
+        }
 
         self.emit_event(EventType::IncomingMsg { chat_id, msg_id });
         chatlist_events::emit_chatlist_changed(self);
