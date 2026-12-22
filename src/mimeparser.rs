@@ -31,7 +31,7 @@ use crate::message::{self, MsgId, Viewtype, get_vcard_summary};
 use crate::param::{Param, Params};
 use crate::simplify::{SimplifiedText, simplify};
 use crate::sync::SyncItems;
-use crate::tools::{get_filemeta, parse_receive_headers, time, validate_id};
+use crate::tools::{get_filemeta, parse_receive_headers, time, validate_group_id};
 use crate::{chatlist_events, location, tools};
 
 /// A parsed MIME message.
@@ -109,6 +109,9 @@ pub(crate) struct MimeMessage {
     /// Parsed `Chat-Broadcast-States` header, if any:
     /// accumulated reaction updates sent by a broadcast channel owner.
     pub(crate) broadcast_reactions: Option<String>,
+
+    /// Velta patch (#852): parsed `Chat-Reaction-Note` header, if any.
+    pub(crate) reaction_note: Option<String>,
 
     /// Standard USENET signature, if any.
     ///
@@ -637,6 +640,7 @@ impl MimeMessage {
             user_avatar: None,
             group_avatar: None,
             broadcast_reactions: None,
+            reaction_note: None,
             footer: None,
             is_mime_modified: false,
             decoded_data: Vec::new(),
@@ -781,6 +785,13 @@ impl MimeMessage {
             .map(|s| s.to_string());
     }
 
+    /// Velta patch (#852): parse optional short text note for a hidden reaction.
+    fn parse_reaction_note_header(&mut self) {
+        self.reaction_note = self
+            .get_header(HeaderDef::ChatReactionNote)
+            .and_then(crate::reaction::sanitize_reaction_note);
+    }
+
     /// Squashes mutitpart chat messages with attachment into single-part messages.
     ///
     /// Delta Chat sends attachments, such as images, in two-part messages, with the first message
@@ -863,6 +874,7 @@ impl MimeMessage {
         self.parse_avatar_headers(context)?;
         self.parse_videochat_headers();
         self.parse_broadcast_reactions_header();
+        self.parse_reaction_note_header();
         self.squash_attachment_parts();
 
         if !context.get_config_bool(Config::Bot).await?
@@ -945,6 +957,14 @@ impl MimeMessage {
         if self.is_bot == Some(true) {
             for part in &mut self.parts {
                 part.param.set(Param::Bot, "1");
+            }
+        }
+
+        // Velta patch (#659): trust the hint only inside a signed, encrypted
+        // message; an unencrypted or outer header is ignored.
+        if self.was_encrypted() && self.get_header(HeaderDef::ChatVeltaClient) == Some("1") {
+            for part in &mut self.parts {
+                part.param.set(Param::VeltaClient, "1");
             }
         }
 
@@ -1055,7 +1075,7 @@ impl MimeMessage {
     /// Returns `Chat-Group-ID` header value if it is a valid group ID.
     pub fn get_chat_group_id(&self) -> Option<&str> {
         self.get_header(HeaderDef::ChatGroupId)
-            .filter(|s| validate_id(s))
+            .filter(|s| validate_group_id(s))
     }
 
     async fn parse_mime_recursive<'a>(

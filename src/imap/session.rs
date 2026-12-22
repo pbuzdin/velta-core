@@ -49,9 +49,8 @@ pub(crate) struct Session {
     /// Should be false if no folder is currently selected.
     pub new_mail: bool,
 
-    /// True if storing the device token on the relay
-    /// was already attempted on this connection.
-    pub(crate) push_token_registered: bool,
+    /// Last push-token update attempted on this connection.
+    pub(crate) push_token_revision: Option<u64>,
 
     pub resync_request_sender: async_channel::Sender<()>,
 }
@@ -85,7 +84,7 @@ impl Session {
             selected_mailbox: None,
             selected_folder_needs_expunge: false,
             new_mail: false,
-            push_token_registered: false,
+            push_token_revision: None,
             resync_request_sender,
         }
     }
@@ -118,6 +117,15 @@ impl Session {
         let uid_last = uid_next.saturating_add(n_uids - 1);
         // fetch messages with larger UID than the last one seen
         let set = format!("{uid_next}:{uid_last}");
+        self.prefetch_set(set).await
+    }
+
+    /// Velta patch (#479): prefetch the messages in the inclusive UID range
+    /// `set` (e.g. "123:456"). Returns the results in ascending UID order.
+    pub(crate) async fn prefetch_set(
+        &mut self,
+        set: String,
+    ) -> Result<Vec<(u32, async_imap::types::Fetch)>> {
         let mut list = self
             .uid_fetch(set, PREFETCH_FLAGS)
             .await

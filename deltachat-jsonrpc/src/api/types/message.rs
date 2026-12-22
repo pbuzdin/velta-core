@@ -53,6 +53,9 @@ pub struct MessageObject {
     /// An error text, if there is one.
     error: Option<String>,
 
+    /// Velta patch (#391): relay address that sent this message, or last tried.
+    sent_via: Option<String>,
+
     timestamp: i64,
     sort_timestamp: i64,
 
@@ -72,6 +75,10 @@ pub struct MessageObject {
 
     /// True if the message was sent by a bot.
     is_bot: bool,
+
+    /// Velta patch (#659): sent from a Velta app (hint from the encrypted
+    /// `Chat-Velta-Client` header, not proof).
+    is_from_velta: bool,
 
     /// when is_info is true this describes what type of system message it is
     system_message_type: SystemMessageType,
@@ -218,6 +225,8 @@ impl MessageObject {
                 .context("state conversion to number failed")?,
             error: message.error(),
 
+            sent_via: message.velta_smtp_via(),
+
             timestamp: message.get_timestamp(),
             sort_timestamp: message.get_sort_timestamp(),
             received_timestamp: message.get_received_timestamp(),
@@ -227,6 +236,7 @@ impl MessageObject {
             is_info: message.is_info(),
             is_forwarded: message.is_forwarded(),
             is_bot: message.is_bot(),
+            is_from_velta: message.is_from_velta(),
             system_message_type: message.get_info_type().into(),
             info_contact_id: message
                 .get_info_contact_id(context)

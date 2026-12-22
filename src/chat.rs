@@ -2442,9 +2442,18 @@ pub async fn send_msg_sync(context: &Context, chat_id: ChatId, msg: &mut Message
     }
     let mut smtp = crate::smtp::Smtp::new();
     for rowid in rowids {
-        send_msg_to_smtp(context, &mut smtp, rowid)
+        let outcome = send_msg_to_smtp(context, &mut smtp, rowid)
             .await
             .context("failed to send message, queued for later sending")?;
+        // Velta #896: `PermanentReject { code: 0 }` is the bound relay gone.
+        // The queue row is deleted and the message already failed; nothing
+        // is queued for later, so do not claim it was.
+        if !matches!(
+            outcome,
+            crate::smtp::SendOutcome::Sent | crate::smtp::SendOutcome::PermanentReject { code: 0 }
+        ) {
+            bail!("failed to send message, queued for later sending");
+        }
     }
     context.emit_msgs_changed(msg.chat_id, msg.id);
     Ok(msg.id)
@@ -2919,6 +2928,356 @@ pub async fn get_chat_msgs_ext(
         )
         .await?;
     Ok(items)
+}
+
+/// Returns the newest visible message ids in chat order, bounded for polling
+/// clients that only need to reconcile the tail of a large history.
+pub async fn get_last_message_ids(
+    context: &Context,
+    chat_id: ChatId,
+    limit: u32,
+) -> Result<Vec<MsgId>> {
+    let limit = i64::from(limit.clamp(1, 1000));
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?
+                AND hidden=0
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?;",
+            (chat_id, limit),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    ids.reverse();
+    Ok(ids)
+}
+
+/// One visible-message window in `(timestamp, id)` order (#799).
+///
+/// Cuts match the UI `pageBounds` helper: `around_id`, else `after_id`,
+/// else `before_id`, else the newest `limit` rows. An unknown `around_id`
+/// or `before_id` falls back to that newest page. An unknown `after_id`
+/// is an empty page. `from_id` (other anchors unset) is the inclusive
+/// suffix starting at that row, capped at `limit`.
+#[derive(Debug)]
+pub struct ChatHistoryWindow {
+    /// Visible message ids, oldest first.
+    pub ids: Vec<MsgId>,
+    /// Rows exist strictly before this window.
+    pub has_older: bool,
+    /// Rows exist strictly after this window.
+    pub has_newer: bool,
+}
+
+/// See [`ChatHistoryWindow`].
+#[expect(clippy::too_many_arguments)]
+pub async fn get_chat_history_window(
+    context: &Context,
+    chat_id: ChatId,
+    before_id: Option<MsgId>,
+    after_id: Option<MsgId>,
+    around_id: Option<MsgId>,
+    from_id: Option<MsgId>,
+    before: u32,
+    limit: u32,
+) -> Result<ChatHistoryWindow> {
+    let limit = usize::try_from(limit).unwrap_or(2000).clamp(1, 2000);
+    let before = usize::try_from(before).unwrap_or(0);
+    if around_id.is_none() && after_id.is_none() && before_id.is_none() {
+        if let Some(from_id) = from_id {
+            return history_from(context, chat_id, from_id, limit).await;
+        }
+        return history_tail(context, chat_id, limit).await;
+    }
+    if let Some(around_id) = around_id {
+        if let Some((ts, id)) = anchor_pos(context, chat_id, around_id).await? {
+            return history_around(context, chat_id, ts, id, before, limit).await;
+        }
+        return history_tail(context, chat_id, limit).await;
+    }
+    if let Some(after_id) = after_id {
+        if let Some((ts, id)) = anchor_pos(context, chat_id, after_id).await? {
+            return history_after(context, chat_id, ts, id, limit).await;
+        }
+        let has_older = context
+            .sql
+            .exists(
+                "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
+                (chat_id,),
+            )
+            .await?;
+        return Ok(ChatHistoryWindow {
+            ids: Vec::new(),
+            has_older,
+            has_newer: false,
+        });
+    }
+    if let Some(before_id) = before_id {
+        if let Some((ts, id)) = anchor_pos(context, chat_id, before_id).await? {
+            return history_before(context, chat_id, ts, id, limit).await;
+        }
+    }
+    history_tail(context, chat_id, limit).await
+}
+
+async fn anchor_pos(
+    context: &Context,
+    chat_id: ChatId,
+    msg_id: MsgId,
+) -> Result<Option<(i64, i64)>> {
+    context
+        .sql
+        .query_row_optional(
+            "SELECT timestamp, id FROM msgs WHERE id=?1 AND chat_id=?2 AND hidden=0",
+            (msg_id, chat_id),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await
+}
+
+async fn history_tail(
+    context: &Context,
+    chat_id: ChatId,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?2",
+            (chat_id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_older = ids.len() > limit;
+    if has_older {
+        ids.pop();
+    }
+    ids.reverse();
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older,
+        has_newer: false,
+    })
+}
+
+async fn history_before(
+    context: &Context,
+    chat_id: ChatId,
+    ts: i64,
+    id: i64,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_older = ids.len() > limit;
+    if has_older {
+        ids.pop();
+    }
+    ids.reverse();
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older,
+        has_newer: true,
+    })
+}
+
+async fn history_after(
+    context: &Context,
+    chat_id: ChatId,
+    ts: i64,
+    id: i64,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp > ?2 OR (timestamp = ?2 AND id > ?3))
+              ORDER BY timestamp, id
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_newer = ids.len() > limit;
+    if has_newer {
+        ids.pop();
+    }
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older: true,
+        has_newer,
+    })
+}
+
+async fn history_from(
+    context: &Context,
+    chat_id: ChatId,
+    msg_id: MsgId,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let Some((ts, id)) = anchor_pos(context, chat_id, msg_id).await? else {
+        return history_tail(context, chat_id, limit).await;
+    };
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp > ?2 OR (timestamp = ?2 AND id >= ?3))
+              ORDER BY timestamp, id
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_newer = ids.len() > limit;
+    if has_newer {
+        ids.pop();
+    }
+    let has_older = context
+        .sql
+        .exists(
+            "SELECT COUNT(*) FROM msgs
+              WHERE chat_id=?1 AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
+            (chat_id, ts, id),
+        )
+        .await?;
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older,
+        has_newer,
+    })
+}
+
+async fn history_around(
+    context: &Context,
+    chat_id: ChatId,
+    ts: i64,
+    id: i64,
+    before: usize,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let idx = context
+        .sql
+        .count(
+            "SELECT COUNT(*) FROM msgs
+              WHERE chat_id=?1 AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
+            (chat_id, ts, id),
+        )
+        .await?;
+    let n = context
+        .sql
+        .count(
+            "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
+            (chat_id,),
+        )
+        .await?;
+    let end = n.min(idx.saturating_sub(before).saturating_add(limit));
+    let start = end.saturating_sub(limit);
+    let ids = if start == end {
+        Vec::new()
+    } else {
+        context
+            .sql
+            .query_map_vec(
+                "SELECT id
+                   FROM msgs
+                  WHERE chat_id=?1
+                    AND hidden=0
+                  ORDER BY timestamp, id
+                  LIMIT ?2 OFFSET ?3",
+                (
+                    chat_id,
+                    i64::try_from(end.saturating_sub(start)).unwrap_or(0),
+                    i64::try_from(start).unwrap_or(0),
+                ),
+                |row| Ok(row.get(0)?),
+            )
+            .await?
+    };
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older: start > 0,
+        has_newer: end < n,
+    })
+}
+
+/// Velta patch (#684, #682): the jsonrpc `get_first_unread_message_of_chat`
+/// walked `get_chat_msgs()` newest to oldest with one `get_state()` query
+/// per message (528 ms on a 50k-message chat). Same answer, one indexed
+/// query.
+///
+/// Semantics identical to the old walk:
+/// - only visible (`hidden=0`) messages count (the `get_chat_msgs_ext()`
+///   filter);
+/// - candidates are incoming fresh/noticed messages; outgoing states are
+///   skipped — they neither count nor stop the walk;
+/// - the walk stopped at the newest seen incoming message, so candidates
+///   are the fresh/noticed messages ordered after every seen one in the
+///   message list's `(timestamp, id)` order; the oldest candidate wins.
+pub async fn get_first_unread_msg_id(context: &Context, chat_id: ChatId) -> Result<Option<MsgId>> {
+    let ids = context
+        .sql
+        .query_map_vec(
+            "SELECT m.id
+               FROM msgs m
+              WHERE m.chat_id=?
+                AND m.hidden=0
+                AND m.state IN (?, ?)
+                AND NOT EXISTS (
+                      SELECT 1
+                        FROM msgs s
+                       WHERE s.chat_id=m.chat_id
+                         AND s.hidden=0
+                         AND s.state=?
+                         AND (s.timestamp, s.id) >= (m.timestamp, m.id))
+              ORDER BY m.timestamp, m.id
+              LIMIT 1;",
+            (
+                chat_id,
+                MessageState::InFresh,
+                MessageState::InNoticed,
+                MessageState::InSeen,
+            ),
+            |row| {
+                let msg_id: MsgId = row.get(0)?;
+                Ok(msg_id)
+            },
+        )
+        .await?;
+    Ok(ids.into_iter().next())
 }
 
 /// Marks all unread messages in all chats as noticed.
@@ -4387,7 +4746,22 @@ pub(crate) async fn save_copy_in_self_talk(
 ///
 /// This is primarily intended to make existing webxdcs available to new chat members.
 pub async fn resend_msgs(context: &Context, msg_ids: &[MsgId]) -> Result<()> {
+    // Velta patch (#394): a plain retry goes back to the normal relay order.
+    for msg_id in msg_ids {
+        crate::smtp::velta_clear_bind(context, *msg_id).await?;
+    }
     resend_msgs_ext(context, msg_ids, None).await
+}
+
+/// Velta patch (#394): resend one own message bound to `addr`. An empty
+/// `addr` asks SMTP for the next relay after the one that last failed.
+pub async fn resend_msg_via(context: &Context, msg_id: MsgId, addr: &str) -> Result<()> {
+    crate::smtp::velta_resend_via(context, msg_id, addr).await
+}
+
+/// Velta #896: drop this device's relay scores, salt, dwell, and cooldowns.
+pub async fn velta_reset_relay_karma(context: &Context) -> Result<()> {
+    crate::smtp::velta_karma_reset(context).await
 }
 
 /// Resends given messages to a contact with fingerprint `to_fingerprint` or, if it's `None`, to
@@ -4624,6 +4998,67 @@ pub async fn add_device_msg(
     msg: Option<&mut Message>,
 ) -> Result<MsgId> {
     add_device_msg_with_importance(context, label, msg, false, time()).await
+}
+
+// Velta #14 reply-thread queries: the chat view's "N replies" chip and
+// thread overlay. Replies are messages whose mime_in_reply_to carries the
+// quoted message's rfc724_mid (set by Message::set_quote). Every message
+// carries In-Reply-To (the chat's latest message), so only rows with a quote
+// param (`q`) that are not forwards (`a`) count; incoming headers keep their
+// <angle brackets>, hence the TRIM. Hidden rows (send_edit_request's own
+// copy quotes the original) are not replies. Scoped to the chat on both sides so
+// cross-chat Message-ID collisions cannot bleed in.
+/// Returns the ids of the messages in `chat_id` that quote `message_id`
+/// (its replies), oldest first. Forwards are not counted as replies.
+pub async fn get_reply_ids(
+    context: &Context,
+    chat_id: ChatId,
+    message_id: MsgId,
+) -> Result<Vec<MsgId>> {
+    let Some(rfc724_mid) = context
+        .sql
+        .query_get_value::<String>("SELECT rfc724_mid FROM msgs WHERE id=?", (message_id,))
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    context
+        .sql
+        .query_map_vec(
+            "SELECT id FROM msgs replies \
+             WHERE chat_id=? AND TRIM(mime_in_reply_to, '<> ')=? AND (char(10) || replies.param) GLOB '*' || char(10) || 'q=*' \
+             AND (char(10) || replies.param) NOT GLOB '*' || char(10) || 'a=*' AND replies.hidden=0 \
+             ORDER BY timestamp, id",
+            (chat_id, rfc724_mid),
+            |row| {
+                let id: MsgId = row.get(0)?;
+                Ok(id)
+            },
+        )
+        .await
+}
+
+/// Returns `(quoted message id, reply count)` for every message in `chat_id`
+/// that has at least one reply (a quoting, non-forwarded message in the same chat).
+pub async fn get_reply_counts(context: &Context, chat_id: ChatId) -> Result<Vec<(MsgId, u32)>> {
+    context
+        .sql
+        .query_map_vec(
+            "SELECT quoted.id, COUNT(replies.id) \
+             FROM msgs replies \
+             CROSS JOIN msgs quoted ON quoted.rfc724_mid = TRIM(replies.mime_in_reply_to, '<> ') \
+             WHERE replies.chat_id=? AND +quoted.chat_id=? AND (char(10) || replies.param) GLOB '*' || char(10) || 'q=*' \
+             AND (char(10) || replies.param) NOT GLOB '*' || char(10) || 'a=*' AND replies.hidden=0 \
+             AND replies.mime_in_reply_to IS NOT NULL AND replies.mime_in_reply_to != '' \
+             GROUP BY quoted.id",
+            (chat_id, chat_id),
+            |row| {
+                let id: MsgId = row.get(0)?;
+                let n: u32 = row.get(1)?;
+                Ok((id, n))
+            },
+        )
+        .await
 }
 
 /// Returns true if device message with a given label was ever added to the device chat.

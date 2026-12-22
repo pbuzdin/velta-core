@@ -137,8 +137,9 @@ async fn get_overlay(context: &Context, qrcode_content: &str) -> Result<Overlay>
     };
     Ok(Overlay::Avatar {
         image: match image {
-            Some(path) => tokio::fs::read(path)
-                .await
+            // Velta #22 (#178): avatars are encrypted at rest; read through the blob layer.
+            Some(path) => crate::blob::open_blob(context, &path)
+                .and_then(|reader| reader.read_all())
                 .context("Cannot read avatar for QR code")
                 .log_err(context)
                 .ok(),
@@ -374,6 +375,33 @@ mod tests {
             panic!("own contact QR code has no avatar");
         };
         assert_eq!(image, Some(avatar));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_velta_overlay_reads_keyed_avatar() -> Result<()> {
+        // Velta #22 (#178): an avatar encrypted at rest reaches the QR overlay as plaintext.
+        let mut tcm = TestContextManager::new();
+        let alice = &tcm.alice().await;
+        let key =
+            crate::attachment::AttachmentKey::from_db_key(&format!("x'{}'", "42".repeat(32)))?
+                .unwrap();
+        *alice.attachment_key.write() = Some(key);
+        let file = alice.dir.path().join("avatar.png");
+        tokio::fs::write(&file, include_bytes!("../test-data/image/avatar64x64.png")).await?;
+        alice
+            .set_config(Config::Selfavatar, Some(file.to_str().unwrap()))
+            .await?;
+        let stored = alice.get_config(Config::Selfavatar).await?.unwrap();
+        assert!(tokio::fs::read(&stored).await?.starts_with(b"VLTA"));
+        let qr = securejoin::get_securejoin_qr(alice, None).await?;
+        let Overlay::Avatar {
+            image: Some(image), ..
+        } = get_overlay(alice, &qr).await?
+        else {
+            panic!("own contact QR code has no avatar");
+        };
+        assert!(image::load_from_memory(&image).is_ok());
         Ok(())
     }
 

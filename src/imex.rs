@@ -7,6 +7,7 @@ use std::pin::Pin;
 use anyhow::{Context as _, Result, bail, ensure, format_err};
 use futures::TryStreamExt;
 use futures_lite::FutureExt;
+use pgp::types::KeyDetails;
 use pin_project::pin_project;
 
 use tokio::fs::{self, File};
@@ -18,17 +19,20 @@ use crate::chat::delete_and_reset_all_device_msgs;
 use crate::config::Config;
 use crate::context::Context;
 use crate::events::EventType;
-use crate::key::{self, self_fingerprint};
+use crate::key::{self, DcKey, SignedSecretKey, self_fingerprint};
 use crate::log::{LogExt, warn};
 use crate::pgp::{autocrypt2, pgp_time};
 use crate::qr::DCBACKUP_VERSION;
 use crate::sql;
-use crate::tools::{TempPathGuard, create_folder, time, usize_to_u64};
+use crate::tools::{
+    TempPathGuard, create_folder, delete_file, get_filesuffix_lc, read_file, time, usize_to_u64,
+    write_file,
+};
 
 mod transfer;
 
 pub(crate) use transfer::maybe_readd_backup_transfer_msg;
-pub use transfer::{BackupProvider, get_backup};
+pub use transfer::{BackupAcceptor, BackupProvider, get_backup, send_backup};
 
 // Name of the database file in the backup.
 const DBFILE_BACKUP_NAME: &str = "dc_database_backup.sqlite";
@@ -38,6 +42,18 @@ pub(crate) const BLOBS_BACKUP_NAME: &str = "blobs_backup";
 #[derive(Debug, Display, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
 #[repr(u32)]
 pub enum ImexMode {
+    /// Export all private keys and all public keys of the user to the
+    /// directory given as `path`. The default key is written to the files
+    /// `{public,private}-key-<addr>-default-<fingerprint>.asc`, if there are more keys, they are
+    /// written to files as `{public,private}-key-<addr>-<id>-<fingerprint>.asc`.
+    ExportSelfKeys = 1,
+
+    /// Import private keys found in `path` if it is a directory, otherwise import a private key
+    /// from `path`.
+    /// The last imported key is made the default keys unless its name contains the string `legacy`.
+    /// Public keys are not imported.
+    ImportSelfKeys = 2,
+
     /// Export a backup to the directory given as `path` with the given `passphrase`.
     /// The backup contains all contacts, chats, images and other data and device independent settings.
     /// The backup does not contain device dependent settings as ringtones or LED notification settings.
@@ -123,6 +139,22 @@ pub async fn has_backup(_context: &Context, dir_name: &Path) -> Result<String> {
     }
 }
 
+async fn set_self_key(context: &Context, armored: &str) -> Result<()> {
+    let secret_key = SignedSecretKey::from_asc(armored)?;
+    let new_secret_key = key::store_self_keypair(context, secret_key.clone()).await?;
+    ensure!(
+        new_secret_key == secret_key,
+        "Failed to import key because we already have a key"
+    );
+
+    info!(
+        context,
+        "Stored self key: {:?}.",
+        secret_key.public_key().fingerprint()
+    );
+    Ok(())
+}
+
 async fn imex_inner(
     context: &Context,
     what: ImexMode,
@@ -133,15 +165,15 @@ async fn imex_inner(
         context,
         "{} path: {}",
         match what {
-            ImexMode::ExportBackup => "Export",
-            ImexMode::ImportBackup => "Import",
+            ImexMode::ExportSelfKeys | ImexMode::ExportBackup => "Export",
+            ImexMode::ImportSelfKeys | ImexMode::ImportBackup => "Import",
         },
         path.display()
     );
     ensure!(context.sql.is_open().await, "Database not opened.");
     context.emit_event(EventType::ImexProgress(1));
 
-    if what == ImexMode::ExportBackup {
+    if what == ImexMode::ExportBackup || what == ImexMode::ExportSelfKeys {
         // before we export anything, make sure the private key exists
         key::ensure_secret_key_exists(context)
             .await
@@ -151,6 +183,9 @@ async fn imex_inner(
     }
 
     match what {
+        ImexMode::ExportSelfKeys => export_self_keys(context, path).await,
+        ImexMode::ImportSelfKeys => import_self_keys(context, path).await,
+
         ImexMode::ExportBackup => {
             export_backup(context, path, passphrase.unwrap_or_default()).await
         }
@@ -173,6 +208,9 @@ async fn import_backup(
 ) -> Result<()> {
     let backup_file = File::open(backup_to_import).await?;
     let file_size = backup_file.metadata().await?.len();
+    if file_size == 0 {
+        bail!("backup file is empty");
+    }
     info!(
         context,
         "Import \"{}\" ({} bytes) to \"{}\".",
@@ -269,7 +307,7 @@ where
                 .read
                 .saturating_add(usize_to_u64(buf.filled().len() - before));
 
-            let progress = std::cmp::min(1000 * *this.read / *this.file_size, 999) as u16;
+            let progress = imex_permille(*this.read, *this.file_size);
             if progress > *this.last_progress {
                 this.context.emit_event(EventType::ImexProgress(progress));
                 *this.last_progress = progress;
@@ -367,6 +405,12 @@ async fn import_backup_stream_inner<R: tokio::io::AsyncRead + Unpin>(
             .ok();
     }
     if res.is_ok() {
+        crate::blob::migrate_plaintext_blobs(context)
+            .await
+            .log_err(context)
+            .ok();
+    }
+    if res.is_ok() {
         delete_and_reset_all_device_msgs(context)
             .await
             .log_err(context)
@@ -417,6 +461,154 @@ fn get_next_backup_path(
     bail!("could not create backup file, disk full?");
 }
 
+/// Imports secret key from a file.
+async fn import_secret_key(context: &Context, path: &Path) -> Result<()> {
+    let buf = read_file(context, path).await?;
+    let armored = std::string::String::from_utf8_lossy(&buf);
+    set_self_key(context, &armored).await?;
+    Ok(())
+}
+
+/// Imports secret keys from the provided file or directory.
+///
+/// If provided path is a file, ASCII-armored secret key is read from the file
+/// and set as the default key.
+///
+/// If provided path is a directory, all files with .asc extension
+/// containing secret keys are imported and the last successfully
+/// imported which does not contain the string "legacy" in its filename
+/// is set as the default.
+#[expect(clippy::arithmetic_side_effects)]
+async fn import_self_keys(context: &Context, path: &Path) -> Result<()> {
+    let attr = tokio::fs::metadata(path).await?;
+
+    if attr.is_file() {
+        info!(
+            context,
+            "Importing secret key from {} as the default key.",
+            path.display()
+        );
+        import_secret_key(context, path).await?;
+        return Ok(());
+    }
+
+    let mut imported_cnt = 0;
+
+    let mut dir_handle = tokio::fs::read_dir(&path).await?;
+    while let Ok(Some(entry)) = dir_handle.next_entry().await {
+        let entry_fn = entry.file_name();
+        let name_f = entry_fn.to_string_lossy();
+        let path_plus_name = path.join(&entry_fn);
+        if let Some(suffix) = get_filesuffix_lc(&name_f) {
+            if suffix != "asc" {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        info!(
+            context,
+            "Considering key file: {}.",
+            path_plus_name.display()
+        );
+
+        if let Err(err) = import_secret_key(context, &path_plus_name).await {
+            warn!(
+                context,
+                "Failed to import secret key from {}: {:#}.",
+                path_plus_name.display(),
+                err
+            );
+            continue;
+        }
+
+        imported_cnt += 1;
+    }
+    ensure!(
+        imported_cnt > 0,
+        "No private keys found in {}.",
+        path.display()
+    );
+    Ok(())
+}
+
+#[expect(clippy::arithmetic_side_effects)]
+async fn export_self_keys(context: &Context, dir: &Path) -> Result<()> {
+    let mut export_errors = 0;
+
+    let keys = context
+        .sql
+        .query_map_vec(
+            "SELECT id, private_key, id=(SELECT value FROM config WHERE keyname='key_id') FROM keypairs;",
+            (),
+            |row| {
+                let id = row.get(0)?;
+                let private_key_blob: Vec<u8> = row.get(1)?;
+                let private_key = SignedSecretKey::from_slice(&private_key_blob);
+                let is_default: i32 = row.get(2)?;
+
+                Ok((id, private_key, is_default))
+            },
+        )
+        .await?;
+    for (id, private_key, is_default) in keys {
+        let id = (is_default == 0).then_some(id);
+
+        let Ok(private_key) = private_key else {
+            export_errors += 1;
+            continue;
+        };
+
+        if let Err(err) = export_key_to_asc_file(context, dir, id, &private_key).await {
+            error!(context, "Failed to export private key: {:#}.", err);
+            export_errors += 1;
+        }
+
+        let public_key = private_key.to_public_key();
+
+        if let Err(err) = export_key_to_asc_file(context, dir, id, &public_key).await {
+            error!(context, "Failed to export public key: {:#}.", err);
+            export_errors += 1;
+        }
+    }
+
+    ensure!(export_errors == 0, "errors while exporting keys");
+    Ok(())
+}
+
+/// Returns the exported key file name inside `dir`.
+async fn export_key_to_asc_file<T>(
+    context: &Context,
+    dir: &Path,
+    id: Option<i64>,
+    key: &T,
+) -> Result<String>
+where
+    T: DcKey,
+{
+    let file_name = {
+        let kind = match T::is_private() {
+            false => "public",
+            true => "private",
+        };
+        let id = id.map_or("default".into(), |i| i.to_string());
+        let fp = key.dc_fingerprint().hex();
+        format!("{kind}-key-{id}-{fp}.asc")
+    };
+    let path = dir.join(&file_name);
+    info!(context, "Exporting key to {}.", path.display());
+
+    // Delete the file if it already exists.
+    delete_file(context, &path).await.ok();
+
+    let content = key.to_asc().into_bytes();
+    write_file(context, &path, &content)
+        .await
+        .with_context(|| format!("cannot write key to {}", path.display()))?;
+    context.emit_event(EventType::ImexFileWritten(path));
+    Ok(file_name)
+}
+
 /// Exports the database to a separate file with the given passphrase.
 ///
 /// Set passphrase to empty string to export the database unencrypted.
@@ -446,7 +638,7 @@ async fn export_backup(context: &Context, dir: &Path, passphrase: String) -> Res
     let mut file_size = 0;
     file_size += temp_db_path.metadata()?.len();
     for blob in blobdir.iter() {
-        file_size += blob.to_abs_path().metadata()?.len()
+        file_size += blob.plaintext_len(context)?
     }
 
     export_backup_stream(context, &temp_db_path, blobdir, file, file_size)
@@ -505,7 +697,7 @@ where
         if let std::task::Poll::Ready(Ok(written)) = res {
             *this.written = this.written.saturating_add(usize_to_u64(written));
 
-            let progress = std::cmp::min(1000 * *this.written / *this.file_size, 999) as u16;
+            let progress = imex_permille(*this.written, *this.file_size);
             if progress > *this.last_progress {
                 this.context.emit_event(EventType::ImexProgress(progress));
                 *this.last_progress = progress;
@@ -529,6 +721,29 @@ where
     }
 }
 
+/// Velta patch (#483): exports the database only (schema, messages, keys; no
+/// blobdir entries). Same tar layout as [`export_backup_stream`] minus the
+/// blobs, so `import_backup_stream` imports it unchanged.
+pub(crate) async fn export_database_stream<W>(
+    context: &Context,
+    temp_db_path: &Path,
+    writer: W,
+    file_size: u64,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + tokio::io::AsyncWriteExt + Unpin + Send + 'static,
+{
+    let writer = ProgressWriter::new(writer, context.clone(), file_size);
+    let mut builder = tokio_tar::Builder::new(writer);
+
+    builder
+        .append_path_with_name(temp_db_path, DBFILE_BACKUP_NAME)
+        .await?;
+
+    builder.finish().await?;
+    Ok(())
+}
+
 /// Exports the database and blobs into a stream.
 pub(crate) async fn export_backup_stream<'a, W>(
     context: &'a Context,
@@ -548,9 +763,19 @@ where
         .await?;
 
     for blob in blobdir.iter() {
-        let mut file = File::open(blob.to_abs_path()).await?;
+        let mut source = blob.open(context)?;
+        let plaintext_len = source.len();
+        let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let mut writer = tokio_util::io::SyncIoBridge::new(writer);
+        let copy = tokio::task::spawn_blocking(move || std::io::copy(&mut source, &mut writer));
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_size(plaintext_len);
+        header.set_mode(0o644);
         let path_in_archive = PathBuf::from(BLOBS_BACKUP_NAME).join(blob.as_name());
-        builder.append_file(path_in_archive, &mut file).await?;
+        builder
+            .append_data(&mut header, path_in_archive, &mut reader)
+            .await?;
+        copy.await??;
     }
 
     builder.finish().await?;
@@ -600,6 +825,18 @@ async fn export_database(context: &Context, dest: &Path, passphrase: String) -> 
                 [],
             )
             .ok(); // Deprecated 2025-07. If verified_one_on_one_chats was not set, this errors, which we ignore
+            // Velta patch (#393): karma is local. The table holds salted
+            // hashes of the route address; the salt makes those hashes
+            // reversible for an IPv4. Neither leaves in a backup.
+            conn.execute("DROP TABLE IF EXISTS backup.velta_smtp_karma", [])
+                .context("failed to drop relay karma from backup")?;
+            conn.execute("DROP TABLE IF EXISTS backup.velta_smtp_cooldown", [])
+                .context("failed to drop relay cooldown from backup")?;
+            conn.execute(
+                "DELETE FROM backup.config                  WHERE keyname IN ('ui.velta.karma_salt', 'ui.velta.karma', 'ui.velta.karma_stick')",
+                [],
+            )
+            .context("failed to drop relay karma config from backup")?;
             conn.execute("DETACH DATABASE backup", [])
                 .context("failed to detach backup database")?;
             res?;
@@ -617,6 +854,16 @@ async fn check_backup_version(context: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Thousandths of `total`, capped at 999 so the final 1000 stays the caller's.
+/// A zero total is an empty file or a lied size: dividing would panic the import.
+#[expect(clippy::arithmetic_side_effects)]
+fn imex_permille(done: u64, total: u64) -> u16 {
+    if total == 0 {
+        return 0;
+    }
+    std::cmp::min(1000u64.saturating_mul(done) / total, 999) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -625,7 +872,129 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::test_utils::{TestContext, TestContextManager};
+    use crate::test_utils::{TestContext, TestContextManager, alice_keypair};
+
+    #[test]
+    fn imex_permille_empty_file_does_not_divide() {
+        assert_eq!(imex_permille(0, 0), 0);
+        assert_eq!(imex_permille(1, 0), 0);
+        assert_eq!(imex_permille(50, 100), 500);
+        assert_eq!(imex_permille(100, 100), 999);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_export_public_key_to_asc_file() {
+        let context = TestContext::new().await;
+        let key = alice_keypair().to_public_key();
+        let blobdir = Path::new("$BLOBDIR");
+        let filename = export_key_to_asc_file(&context.ctx, blobdir, None, &key)
+            .await
+            .unwrap();
+        assert!(filename.starts_with("public-key-default-"));
+        assert!(filename.ends_with(".asc"));
+        let blobdir = context.ctx.get_blobdir().to_str().unwrap();
+        let filename = format!("{blobdir}/{filename}");
+        let bytes = tokio::fs::read(&filename).await.unwrap();
+
+        assert_eq!(bytes, key.to_asc().into_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_import_private_key_exported_to_asc_file() {
+        let context = TestContext::new().await;
+        let key = alice_keypair();
+        let blobdir = Path::new("$BLOBDIR");
+        let filename = export_key_to_asc_file(&context.ctx, blobdir, None, &key)
+            .await
+            .unwrap();
+        let fingerprint = filename
+            .strip_prefix("private-key-default-")
+            .unwrap()
+            .strip_suffix(".asc")
+            .unwrap();
+        assert_eq!(fingerprint, key.dc_fingerprint().hex());
+        let blobdir = context.ctx.get_blobdir().to_str().unwrap();
+        let filename = format!("{blobdir}/{filename}");
+        let bytes = tokio::fs::read(&filename).await.unwrap();
+
+        assert_eq!(bytes, key.to_asc().into_bytes());
+
+        let alice = &TestContext::new().await;
+        if let Err(err) = imex(alice, ImexMode::ImportSelfKeys, Path::new(&filename), None).await {
+            panic!("got error on import: {err:#}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_export_and_import_key_from_dir() {
+        let export_dir = tempfile::tempdir().unwrap();
+
+        let context = TestContext::new_alice().await;
+        if let Err(err) = imex(
+            &context.ctx,
+            ImexMode::ExportSelfKeys,
+            export_dir.path(),
+            None,
+        )
+        .await
+        {
+            panic!("got error on export: {err:#}");
+        }
+
+        let context2 = TestContext::new().await;
+        if let Err(err) = imex(
+            &context2.ctx,
+            ImexMode::ImportSelfKeys,
+            export_dir.path(),
+            None,
+        )
+        .await
+        {
+            panic!("got error on import: {err:#}");
+        }
+        context2.assert_warn("Failed to import secret key").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_import_second_key() -> Result<()> {
+        let alice = &TestContext::new_alice().await;
+        let chat = alice.create_chat(alice).await;
+        let sent = alice.send_text(chat.id, "Encrypted with old key").await;
+        let export_dir = tempfile::tempdir()?;
+
+        let alice = &TestContext::new().await;
+        alice.configure_addr("alice@example.org").await;
+        imex(alice, ImexMode::ExportSelfKeys, export_dir.path(), None).await?;
+
+        let alice = &TestContext::new_alice().await;
+        let old_key = key::load_self_secret_key(alice).await?;
+
+        assert!(
+            imex(alice, ImexMode::ImportSelfKeys, export_dir.path(), None)
+                .await
+                .is_err()
+        );
+
+        // Importing a second key is not allowed anymore,
+        // even as a non-default key.
+        assert_eq!(key::load_self_secret_key(alice).await?, old_key);
+
+        let msg = alice.recv_msg(&sent).await;
+        assert!(msg.get_showpadlock());
+        assert_eq!(msg.chat_id, alice.get_self_chat().await.id);
+        assert_eq!(msg.get_text(), "Encrypted with old key");
+
+        alice
+            .assert_warns_or_errors(&[
+                "Failed to import key because we already have a key",
+                "rPGP error: unexpected block type: PGP PUBLIC KEY BLOCK",
+                "IMEX failed to complete",
+                "No private keys found in",
+            ])
+            .await;
+
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_export_and_import_backup() -> Result<()> {

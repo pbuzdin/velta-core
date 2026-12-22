@@ -41,6 +41,15 @@ pub(crate) mod connectivity;
 #[derive(Debug, Default)]
 pub(crate) struct SchedulerState {
     inner: RwLock<InnerSchedulerState>,
+    /// Velta #27 (#241): an interrupt skipped by a #18 `try_read` (IO
+    /// start/stop held the lock) is delivered on the next start instead of
+    /// being lost.
+    velta_wake_pending: std::sync::atomic::AtomicBool,
+    /// Velta #394: abort an in-flight SMTP send so a per-message bind is
+    /// read before that attempt can finish on the relay it was already using.
+    /// `notify_waiters` stores no permit, so a kick during idle does not
+    /// cancel the next send.
+    velta_smtp_kick: tokio::sync::Notify,
 }
 
 impl SchedulerState {
@@ -58,7 +67,15 @@ impl SchedulerState {
     pub(crate) async fn start(&self, context: &Context) {
         let mut inner = self.inner.write().await;
         match *inner {
-            InnerSchedulerState::Started(_) => (),
+            // Velta #27: a wake skipped while a no-op start was queued.
+            InnerSchedulerState::Started(ref scheduler) => {
+                if self.velta_wake_pending.swap(false, Ordering::SeqCst) {
+                    scheduler.interrupt_inbox();
+                    scheduler.interrupt_smtp();
+                    // Velta #27 (#260): the running start delivers skipped ephemeral wakes too.
+                    scheduler.interrupt_ephemeral_task();
+                }
+            }
             InnerSchedulerState::Stopped => Self::do_start(&mut inner, context).await,
             InnerSchedulerState::Paused {
                 ref mut started, ..
@@ -77,6 +94,17 @@ impl SchedulerState {
 
         match Scheduler::start(context).await {
             Ok(scheduler) => {
+                // Velta #27: deliver interrupts skipped during the restart.
+                if context
+                    .scheduler
+                    .velta_wake_pending
+                    .swap(false, Ordering::SeqCst)
+                {
+                    scheduler.interrupt_inbox();
+                    scheduler.interrupt_smtp();
+                    // Velta #27 (#260): the restart delivers skipped ephemeral wakes too.
+                    scheduler.interrupt_ephemeral_task();
+                }
                 *inner = InnerSchedulerState::Started(scheduler);
                 context.emit_event(EventType::ConnectivityChanged);
             }
@@ -211,8 +239,14 @@ impl SchedulerState {
 
     /// Interrupts IDLE on all transports so that they fetch,
     /// and marks them as having work to do.
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn interrupt_inbox_idle(&self) {
-        let inner = self.inner.read().await;
+        // Velta #18 (interrupt_inbox_idle): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (interrupt_inbox_idle): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         let inboxes = match *inner {
             InnerSchedulerState::Started(ref scheduler) => {
                 scheduler.interrupt_inbox();
@@ -229,8 +263,14 @@ impl SchedulerState {
     }
 
     /// Indicate that the network likely is lost.
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn maybe_network_lost(&self, context: &Context) {
-        let inner = self.inner.read().await;
+        // Velta #18 (maybe_network_lost): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (maybe_network_lost): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         let stores = match *inner {
             InnerSchedulerState::Started(ref scheduler) => {
                 scheduler.maybe_network_lost();
@@ -245,36 +285,71 @@ impl SchedulerState {
         connectivity::maybe_network_lost(context, stores);
     }
 
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn interrupt_inbox(&self) {
-        let inner = self.inner.read().await;
+        // Velta #18 (interrupt_inbox): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (interrupt_inbox): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         if let InnerSchedulerState::Started(ref scheduler) = *inner {
             scheduler.interrupt_inbox();
         }
     }
 
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn interrupt_smtp(&self) {
-        let inner = self.inner.read().await;
+        // Velta #18 (interrupt_smtp): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (interrupt_smtp): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         if let InnerSchedulerState::Started(ref scheduler) = *inner {
             scheduler.interrupt_smtp();
         }
     }
 
+    /// Velta #394: drop the SMTP attempt already on the wire.
+    pub(crate) fn velta_kick_smtp(&self) {
+        self.velta_smtp_kick.notify_waiters();
+    }
+
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn interrupt_ephemeral_task(&self) {
-        let inner = self.inner.read().await;
+        // Velta #18 (interrupt_ephemeral_task): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (interrupt_ephemeral_task): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         if let InnerSchedulerState::Started(ref scheduler) = *inner {
             scheduler.interrupt_ephemeral_task();
         }
     }
 
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn interrupt_location(&self) {
-        let inner = self.inner.read().await;
+        // Velta #18 (interrupt_location): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (interrupt_location): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         if let InnerSchedulerState::Started(ref scheduler) = *inner {
             scheduler.interrupt_location();
         }
     }
 
+    #[allow(clippy::unused_async)] // Velta #18: try_read() removed the only await; upstream callers .await this
     pub(crate) async fn interrupt_recently_seen(&self, contact_id: ContactId, timestamp: i64) {
-        let inner = self.inner.read().await;
+        // Velta #18 (interrupt_recently_seen): never wait behind an IO start/stop (#176).
+        let Ok(inner) = self.inner.try_read() else {
+            // Velta #27 (interrupt_recently_seen): remember the wake for the next start.
+            self.velta_wake_pending.store(true, Ordering::SeqCst);
+            return;
+        };
         if let InnerSchedulerState::Started(ref scheduler) = *inner {
             scheduler.interrupt_recently_seen(contact_id, timestamp);
         }
@@ -292,7 +367,12 @@ impl SchedulerState {
 
         let stop_token = CancellationToken::new();
         let mut set = JoinSet::new();
+        // Velta patch (#24, #189): paused transports are not fetched.
+        let velta_disabled = crate::transport::velta_disabled_transports(context).await?;
         for (transport_id, param) in ConfiguredLoginParam::load_all(context).await? {
+            if velta_disabled.contains(&param.addr.to_lowercase()) {
+                continue;
+            }
             let context = context.clone();
             let stop_token = stop_token.clone();
             set.spawn(async move {
@@ -616,21 +696,41 @@ async fn smtp_loop(ctx: Context, smtp_handlers: SmtpConnectionHandlers) {
 
         let mut timeout = None;
         loop {
-            if let Err(err) = send_smtp_messages(&ctx, &mut connection).await {
-                warn!(ctx, "send_smtp_messages failed: {:#}.", err);
-                timeout = Some(timeout.unwrap_or(30));
-            } else {
-                timeout = None;
-                let duration_until_can_send = ctx.ratelimit.read().await.until_can_send();
-                if !duration_until_can_send.is_zero() {
-                    info!(
-                        ctx,
-                        "smtp got rate limited, waiting for {} until can send again",
-                        duration_to_str(duration_until_can_send)
-                    );
-                    tokio::time::sleep(duration_until_can_send).await;
-                    continue;
+            // Velta #394: a bind must win over the attempt already inside
+            // send_smtp_messages. That attempt would finish on the live
+            // relay and then drop the bind.
+            let velta_kicked = tokio::select! {
+                biased;
+                _ = ctx.scheduler.velta_smtp_kick.notified() => true,
+                res = send_smtp_messages(&ctx, &mut connection) => {
+                    if let Err(err) = res {
+                        if let Some(wait) = err.downcast_ref::<crate::smtp::VeltaDeferred>() {
+                            timeout = Some(wait.0.max(1));
+                        } else {
+                            warn!(ctx, "send_smtp_messages failed: {:#}.", err);
+                            timeout = Some(timeout.unwrap_or(30));
+                        }
+                    } else {
+                        timeout = None;
+                        let duration_until_can_send = ctx.ratelimit.read().await.until_can_send();
+                        if !duration_until_can_send.is_zero() {
+                            info!(
+                                ctx,
+                                "smtp got rate limited, waiting for {} until can send again",
+                                duration_to_str(duration_until_can_send)
+                            );
+                            tokio::time::sleep(duration_until_can_send).await;
+                            continue;
+                        }
+                    }
+                    false
                 }
+            };
+            if velta_kicked {
+                connection.disconnect();
+                info!(ctx, "SMTP send aborted: message bound to another relay.");
+                timeout = None;
+                continue;
             }
 
             stats::maybe_update_message_stats(&ctx)
@@ -719,7 +819,13 @@ impl Scheduler {
 
         let mut inboxes = Vec::new();
 
+        // Velta patch (#24, #189): paused transports stay down; toggling
+        // takes effect at the next IO start. Sends exclude them immediately.
+        let velta_disabled = crate::transport::velta_disabled_transports(ctx).await?;
         for (transport_id, configured_login_param) in ConfiguredLoginParam::load_all(ctx).await? {
+            if velta_disabled.contains(&configured_login_param.addr.to_lowercase()) {
+                continue;
+            }
             let (conn_state, inbox_handlers) =
                 ImapConnectionState::new(ctx, transport_id, configured_login_param.clone()).await?;
             let handle = {
@@ -819,6 +925,15 @@ impl Scheduler {
         }
         self.smtp.stop();
 
+        // Velta #21 (#176) test hook: simulate IMAP/SMTP tasks that take
+        // long to wind down (dead proxy), for tests/core-stall. Unset = no-op.
+        if let Some(ms) = std::env::var("VELTA_TEST_STOP_IO_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+
         // Actually shutdown tasks.
         let timeout_duration = std::time::Duration::from_secs(30);
 
@@ -874,6 +989,8 @@ struct ConnectionState {
     idle_interrupt_sender: Sender<()>,
     /// Mutex to pass connectivity info between IMAP/SMTP threads and the API
     connectivity: ConnectivityStore,
+    /// Velta patch (#79): transport the SMTP loop is bound to (0 = none).
+    sending_transport: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl ConnectionState {
@@ -905,15 +1022,27 @@ impl SmtpConnectionState {
             idle_interrupt_receiver,
         };
 
+        // Velta patch (#79): shared handle to the SMTP loop's bound
+        // transport, so the connectivity HTML can report actual failover.
+        let sending_transport = handlers.connection.sending_transport.clone();
+
         let state = ConnectionState {
             stop_token,
             idle_interrupt_sender,
             connectivity: handlers.connection.connectivity.clone(),
+            sending_transport,
         };
 
         let conn = SmtpConnectionState { state };
 
         (conn, handlers)
+    }
+
+    /// Transport the SMTP loop is currently bound to (0 = none). Velta #79.
+    pub(crate) fn sending_transport(&self) -> u32 {
+        self.state
+            .sending_transport
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Interrupt any form of idle.
@@ -958,6 +1087,7 @@ impl ImapConnectionState {
             stop_token,
             idle_interrupt_sender,
             connectivity: handlers.connection.connectivity.clone(),
+            sending_transport: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
 
         let conn = ImapConnectionState { state };

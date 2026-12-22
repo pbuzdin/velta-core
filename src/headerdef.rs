@@ -56,6 +56,11 @@ pub enum HeaderDef {
     ContentType,
     ContentId,
     ChatVersion,
+    /// Velta patch (#659): "1" = sent from a Velta app. Protected part only.
+    ChatVeltaClient,
+    /// Velta patch (#31, #470): "1" = the sending client fetches iroh file
+    /// tickets (automatic large-file transfer).
+    ChatVeltaXfer,
     ChatGroupId,
     ChatGroupName,
     ChatGroupNameChanged,
@@ -124,6 +129,10 @@ pub enum HeaderDef {
     /// Broadcasted reactions for this or other chat messages.
     /// See broadcast_reactions.rs for the wire format.
     ChatBroadcastStates,
+
+    /// Velta patch (#852): optional short text note attached to a hidden reaction.
+    /// Ignored by stock Delta Chat peers.
+    ChatReactionNote,
 
     /// [Autocrypt](https://autocrypt.org/) header.
     Autocrypt,

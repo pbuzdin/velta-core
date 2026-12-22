@@ -700,6 +700,65 @@ async fn test_from_before_autocrypt() -> Result<()> {
     Ok(())
 }
 
+/// Velta patch #659: `Chat-Velta-Client` rides only inside the encrypted
+/// part, the opt-out stops it, unencrypted mail never carries it, and a
+/// forged unencrypted header is ignored by the receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_client_marker() -> Result<()> {
+    let mut tcm = TestContextManager::new();
+    let alice = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat = tcm.send_recv_accept(alice, bob, "alice->bob").await.chat_id;
+
+    // Default on: inside the encrypted part, never in the outer headers.
+    let sent = bob.send_text(chat, "hi from velta").await;
+    assert!(!sent.payload.contains("Chat-Velta-Client"));
+    let outer = mailparse::parse_mail(sent.payload.as_bytes())?;
+    assert_eq!(outer.headers.get_first_value("Chat-Velta-Client"), None);
+    let mime = MimeMessage::from_bytes(alice, sent.payload.as_bytes()).await?;
+    assert!(mime.was_encrypted());
+    assert_eq!(mime.get_header(HeaderDef::ChatVeltaClient), Some("1"));
+    let rcvd = alice.recv_msg(&sent).await;
+    assert!(rcvd.get_showpadlock());
+    assert!(rcvd.is_from_velta());
+
+    // Opt-out: not sent, not shown.
+    bob.set_ui_config("ui.velta.client_marker", Some("0"))
+        .await?;
+    let sent = bob.send_text(chat, "quiet").await;
+    let mime = MimeMessage::from_bytes(alice, sent.payload.as_bytes()).await?;
+    assert!(mime.was_encrypted());
+    assert_eq!(mime.get_header(HeaderDef::ChatVeltaClient), None);
+    assert!(!alice.recv_msg(&sent).await.is_from_velta());
+    bob.set_ui_config("ui.velta.client_marker", None).await?;
+
+    // Core 2.70.0 (upstream #8808) no longer sends unencrypted mail at all.
+    // A forged header in received unencrypted mail is never trusted: the
+    // core drops the whole mail now.
+    let forged = b"From: Mallory <mallory@example.net>\r\n\
+To: alice@example.org\r\n\
+Subject: hi\r\n\
+Message-ID: <velta-forged@example.net>\r\n\
+Chat-Version: 1.0\r\n\
+Chat-Velta-Client: 1\r\n\
+Date: Sun, 22 Mar 2020 22:37:57 +0000\r\n\
+\r\n\
+forged\r\n";
+    let received = receive_imf(alice, forged, false).await?;
+    alice
+        .assert_warn("Fetched unencrypted message, ignoring")
+        .await;
+    if let Some(received) = received {
+        for id in received.msg_ids {
+            if let Some(msg) = Message::load_from_db_optional(alice, id).await? {
+                assert!(!msg.get_showpadlock());
+                assert!(!msg.is_from_velta());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_protected_headers_directive() -> Result<()> {
     let mut tcm = TestContextManager::new();

@@ -41,7 +41,7 @@ use crate::param::{Param, Params};
 use crate::peer_channels::{add_gossip_peer_from_header, insert_topic_stub, iroh_topic_from_str};
 use crate::pinned_messages::handle_pinned_state_from_wire;
 use crate::reaction::broadcast_reactions::receive_broadcast_reactions;
-use crate::reaction::{Reaction, set_msg_reaction};
+use crate::reaction::{Reaction, set_msg_reaction_with_note};
 use crate::securejoin::{
     self, get_secure_join_step, handle_securejoin_handshake, observe_securejoin_on_other_device,
 };
@@ -490,6 +490,24 @@ pub(crate) async fn receive_imf_inner(
             return Ok(None);
         }
     };
+
+    // Velta patch (#31, #470): a signed message from a key-contact that
+    // carries Chat-Velta-Xfer marks the contact as able to fetch iroh file
+    // tickets. Never cleared by messages without it (the contact's other
+    // devices may lack the feature; they get the email copy).
+    if fingerprint.is_some()
+        && !from_id.is_special()
+        && mime_parser.get_header(HeaderDef::ChatVeltaXfer) == Some("1")
+    {
+        context
+            .set_ui_config(
+                &format!("ui.velta.xfer.peer.{}", from_id.to_u32()),
+                Some(&tools::time().to_string()),
+            )
+            .await
+            .log_err(context)
+            .ok();
+    }
 
     // Lookup parent message.
     //
@@ -1628,6 +1646,25 @@ async fn add_parts(
                 "Ignoring ephemeral timer change to {ephemeral_timer:?} because it is outdated."
             );
         }
+    } else if !chat_id.is_special()
+        && !mime_parser.parts.is_empty()
+        && mime_parser.is_system_message == SystemMessage::EphemeralTimerChanged
+    {
+        // Velta patch (#479): an explicit timer change that equals the current
+        // value still has to leave its timestamp behind. Otherwise the newest-first
+        // sync applies "off" (no-op, nothing recorded) and then an older "1 hour"
+        // change, which is newer than the stored timestamp 0, wins.
+        // (Admin groups #177 archived at core 2.71.0: no admin check here.)
+        let members = chat::get_chat_contacts(context, chat_id).await?;
+        if !members.contains(&ContactId::SELF) || members.contains(&from_id) {
+            chat_id
+                .update_timestamp(
+                    context,
+                    Param::EphemeralSettingsTimestamp,
+                    mime_parser.timestamp_sent,
+                )
+                .await?;
+        }
     }
 
     let mut better_msg = if mime_parser.is_system_message == SystemMessage::LocationStreamingEnabled
@@ -1813,13 +1850,14 @@ async fn add_parts(
             let reaction_str = simplify::remove_footers(part.msg.as_str());
             let is_incoming_fresh =
                 mime_parser.incoming && !seen && chat_id_blocked == Blocked::Not;
-            set_msg_reaction(
+            set_msg_reaction_with_note(
                 context,
                 mime_in_reply_to,
                 chat_id,
                 from_id,
                 sort_timestamp,
                 Reaction::new(reaction_str.as_str()),
+                mime_parser.reaction_note.as_deref(),
                 is_incoming_fresh,
             )
             .await?;

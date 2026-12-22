@@ -6703,3 +6703,210 @@ async fn test_long_html_message() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_last_message_ids_are_bounded_and_keep_chat_order() -> Result<()> {
+    let mut tcm = TestContextManager::new();
+    let alice = tcm.alice().await;
+    let bob = tcm.bob().await;
+    let chat_id = alice.create_chat_id(&bob).await;
+
+    for n in 0..4 {
+        let sent = alice.send_text(chat_id, &format!("tail {n}")).await;
+        let _ = bob.recv_msg(&sent).await;
+    }
+
+    let all = get_chat_msgs(&alice, chat_id).await?;
+    let expected: Vec<MsgId> = all
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .filter_map(|item| match item {
+            ChatItem::Message { msg_id } => Some(*msg_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(get_last_message_ids(&alice, chat_id, 2).await?, expected);
+    Ok(())
+}
+
+fn history_page_bounds(
+    ids: &[MsgId],
+    before_id: Option<MsgId>,
+    after_id: Option<MsgId>,
+    around_id: Option<MsgId>,
+    before: usize,
+    limit: usize,
+) -> (Vec<MsgId>, bool, bool) {
+    let n = ids.len();
+    let pos = |id: MsgId| ids.iter().position(|item| *item == id);
+    let (start, end) = if let Some(around_id) = around_id {
+        if let Some(idx) = pos(around_id) {
+            let end = n.min(idx.saturating_sub(before).saturating_add(limit));
+            (end.saturating_sub(limit), end)
+        } else {
+            (n.saturating_sub(limit), n)
+        }
+    } else if let Some(after_id) = after_id {
+        match pos(after_id) {
+            Some(idx) => (idx + 1, n.min(idx + 1 + limit)),
+            None => (n, n),
+        }
+    } else {
+        let end = before_id.and_then(pos).unwrap_or(n);
+        (end.saturating_sub(limit), end)
+    };
+    (ids[start..end].to_vec(), start > 0, end < n)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_chat_history_window_matches_page_bounds() -> Result<()> {
+    let mut tcm = TestContextManager::new();
+    let alice = tcm.alice().await;
+    let bob = tcm.bob().await;
+    let chat_id = alice.create_chat_id(&bob).await;
+    for n in 0..6 {
+        alice.send_text(chat_id, &format!("page {n}")).await;
+    }
+    let all: Vec<MsgId> = get_chat_msgs(&alice, chat_id)
+        .await?
+        .into_iter()
+        .filter_map(|item| match item {
+            ChatItem::Message { msg_id } => Some(msg_id),
+            ChatItem::DayMarker { .. } => None,
+        })
+        .collect();
+    assert!(all.len() >= 6);
+
+    let check = |window: ChatHistoryWindow, expected: (Vec<MsgId>, bool, bool)| {
+        assert_eq!(window.ids, expected.0);
+        assert_eq!(window.has_older, expected.1);
+        assert_eq!(window.has_newer, expected.2);
+    };
+    check(
+        get_chat_history_window(&alice, chat_id, None, None, None, None, 10, 2).await?,
+        history_page_bounds(&all, None, None, None, 10, 2),
+    );
+    let mid = all[all.len() / 2];
+    check(
+        get_chat_history_window(&alice, chat_id, None, None, Some(mid), None, 1, 3).await?,
+        history_page_bounds(&all, None, None, Some(mid), 1, 3),
+    );
+    check(
+        get_chat_history_window(&alice, chat_id, Some(all[2]), None, None, None, 10, 2).await?,
+        history_page_bounds(&all, Some(all[2]), None, None, 10, 2),
+    );
+    check(
+        get_chat_history_window(&alice, chat_id, None, Some(all[1]), None, None, 10, 2).await?,
+        history_page_bounds(&all, None, Some(all[1]), None, 10, 2),
+    );
+    check(
+        get_chat_history_window(
+            &alice,
+            chat_id,
+            None,
+            Some(MsgId::new(u32::MAX)),
+            None,
+            None,
+            10,
+            2,
+        )
+        .await?,
+        history_page_bounds(&all, None, Some(MsgId::new(u32::MAX)), None, 10, 2),
+    );
+    check(
+        get_chat_history_window(
+            &alice,
+            chat_id,
+            Some(*all.first().unwrap()),
+            None,
+            None,
+            None,
+            10,
+            2,
+        )
+        .await?,
+        history_page_bounds(&all, Some(*all.first().unwrap()), None, None, 10, 2),
+    );
+
+    let from = all[1];
+    let suffix =
+        get_chat_history_window(&alice, chat_id, None, None, None, Some(from), 0, 2).await?;
+    assert_eq!(suffix.ids, vec![all[1], all[2]]);
+    assert!(suffix.has_older);
+    assert!(suffix.has_newer);
+    Ok(())
+}
+
+/// Velta #684 (#682): get_first_unread_msg_id() answers in one SQL query
+/// what the jsonrpc layer used to walk message by message. The explicit
+/// expectations below encode the old walk's results: newest-to-oldest,
+/// stop at the newest seen incoming message, collect incoming
+/// fresh/noticed, skip outgoing without stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_first_unread_single_query() -> Result<()> {
+    let mut tcm = TestContextManager::new();
+    let alice = tcm.alice().await;
+    let bob = tcm.bob().await;
+    let alice_chat_id = alice.create_chat_id(&bob).await;
+
+    // Bob's history: in id1, in id2, out, in id4, in id5 (all incoming
+    // start fresh).
+    let sent = alice.send_text(alice_chat_id, "one").await;
+    let m1 = bob.recv_msg(&sent).await;
+    let bob_chat_id = m1.chat_id;
+    bob_chat_id.accept(&bob).await?;
+    let sent = alice.send_text(alice_chat_id, "two").await;
+    let m2 = bob.recv_msg(&sent).await;
+    bob.send_text(bob_chat_id, "outgoing").await;
+    let sent = alice.send_text(alice_chat_id, "three").await;
+    let m4 = bob.recv_msg(&sent).await;
+    let sent = alice.send_text(alice_chat_id, "four").await;
+    let m5 = bob.recv_msg(&sent).await;
+
+    // Nothing seen: the oldest unread incoming item wins — the auto
+    // created "end-to-end encrypted" info message (incoming, noticed),
+    // exactly what the old walk returned.
+    let info_id = match get_chat_msgs(&bob, bob_chat_id).await?.first() {
+        Some(ChatItem::Message { msg_id }) => *msg_id,
+        other => panic!("expected info message first, got {other:?}"),
+    };
+    assert_eq!(
+        get_first_unread_msg_id(&bob, bob_chat_id).await?,
+        Some(info_id)
+    );
+
+    // The newest seen incoming message bounds the walk; the outgoing
+    // message after it neither counts nor stops the walk.
+    crate::message::markseen_msgs(&bob, vec![m1.id]).await?;
+    assert_eq!(
+        get_first_unread_msg_id(&bob, bob_chat_id).await?,
+        Some(m2.id)
+    );
+    crate::message::markseen_msgs(&bob, vec![m2.id]).await?;
+    assert_eq!(
+        get_first_unread_msg_id(&bob, bob_chat_id).await?,
+        Some(m4.id)
+    );
+
+    // Noticed incoming messages still count as unread.
+    marknoticed_chat(&bob, bob_chat_id).await?;
+    crate::message::markseen_msgs(&bob, vec![m4.id]).await?;
+    assert_eq!(
+        get_first_unread_msg_id(&bob, bob_chat_id).await?,
+        Some(m5.id)
+    );
+
+    // Everything seen: no first unread message.
+    crate::message::markseen_msgs(&bob, vec![m5.id]).await?;
+    assert_eq!(get_first_unread_msg_id(&bob, bob_chat_id).await?, None);
+
+    // markfresh_chat() makes the last incoming message unread again.
+    markfresh_chat(&bob, bob_chat_id).await?;
+    assert_eq!(
+        get_first_unread_msg_id(&bob, bob_chat_id).await?,
+        Some(m5.id)
+    );
+    Ok(())
+}
