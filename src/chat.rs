@@ -307,11 +307,8 @@ impl ChatId {
             ).await?;
 
         let chat_id = ChatId::new(u32::try_from(row_id)?);
-        let chat = Chat::load_from_db(context, chat_id).await?;
 
-        if chat.is_encrypted(context).await? {
-            chat_id.add_e2ee_notice(context, timestamp).await?;
-        }
+        chat_id.add_e2ee_notice(context, timestamp).await?;
 
         info!(
             context,
@@ -704,7 +701,7 @@ SELECT id, rfc724_mid, pre_rfc724_mid, timestamp, ?, 1 FROM msgs WHERE chat_id=?
         context
             .set_config_internal(Config::LastHousekeeping, None)
             .await?;
-        context.scheduler.interrupt_smtp().await;
+        context.scheduler.interrupt_inbox().await;
 
         Ok(())
     }
@@ -1081,11 +1078,6 @@ SELECT id, rfc724_mid, pre_rfc724_mid, timestamp, ?, 1 FROM msgs WHERE chat_id=?
     ///
     /// To get more verbose summary for a contact, including its key fingerprint, use [`Contact::get_encrinfo`].
     pub async fn get_encryption_info(self, context: &Context) -> Result<String> {
-        let chat = Chat::load_from_db(context, self).await?;
-        if !chat.is_encrypted(context).await? {
-            return Ok(stock_str::encr_none(context));
-        }
-
         let mut ret = stock_str::messages_are_e2ee(context) + "\n";
 
         for &contact_id in get_chat_contacts(context, self)
@@ -1452,16 +1444,8 @@ impl Chat {
             return Ok(Some(get_device_icon(context).await?));
         } else if self.is_self_talk() {
             return Ok(Some(get_saved_messages_icon(context).await?));
-        } else if !self.is_encrypted(context).await? {
-            // This is an unencrypted chat, show a special avatar that marks it as such.
-            return Ok(Some(get_abs_path(
-                context,
-                Path::new(&get_unencrypted_icon(context).await?),
-            )));
         } else if self.typ == Chattype::Single {
             // For single chats, we always use the same avatar as for the contact
-            // This is before the `self.is_encrypted()` check, because that function
-            // has two database calls, i.e. it's slow
             let contacts = get_chat_contacts(context, self.id).await?;
             if let Some(contact_id) = contacts.first() {
                 let contact = Contact::get_by_id(context, *contact_id).await?;
@@ -1549,41 +1533,6 @@ impl Chat {
     /// This means a message has been sent to it and it _not_ only exists on the users device.
     pub fn is_promoted(&self) -> bool {
         !self.is_unpromoted()
-    }
-
-    /// Returns true if the chat is encrypted.
-    pub async fn is_encrypted(&self, context: &Context) -> Result<bool> {
-        let is_encrypted = self.is_self_talk()
-            || match self.typ {
-                Chattype::Single => {
-                    match context
-                        .sql
-                        .query_row_optional(
-                            "SELECT cc.contact_id, c.fingerprint<>''
-                             FROM chats_contacts cc LEFT JOIN contacts c
-                                 ON c.id=cc.contact_id
-                             WHERE cc.chat_id=?
-                            ",
-                            (self.id,),
-                            |row| {
-                                let id: ContactId = row.get(0)?;
-                                let is_key: bool = row.get(1)?;
-                                Ok((id, is_key))
-                            },
-                        )
-                        .await?
-                    {
-                        Some((id, is_key)) => is_key || id == ContactId::DEVICE,
-                        None => true,
-                    }
-                }
-                Chattype::Group => {
-                    // Do not encrypt ad-hoc groups.
-                    !self.grpid.is_empty()
-                }
-                Chattype::OutBroadcast | Chattype::InBroadcast => true,
-            };
-        Ok(is_encrypted)
     }
 
     /// Returns true if location streaming is enabled in the chat.
@@ -1893,45 +1842,27 @@ impl Chat {
 
     /// Sends a `SyncAction` synchronising chat contacts to other devices.
     pub(crate) async fn sync_contacts(&self, context: &Context) -> Result<()> {
-        if self.is_encrypted(context).await? {
-            let self_fp = self_fingerprint(context).await?;
-            let fingerprint_addrs = context
-                .sql
-                .query_map_vec(
-                    "SELECT c.id, c.fingerprint, c.addr
+        let self_fp = self_fingerprint(context).await?;
+        let fingerprint_addrs = context
+            .sql
+            .query_map_vec(
+                "SELECT c.id, c.fingerprint, c.addr
                      FROM contacts c INNER JOIN chats_contacts cc
                      ON c.id=cc.contact_id
                      WHERE cc.chat_id=? AND cc.add_timestamp >= cc.remove_timestamp",
-                    (self.id,),
-                    |row| {
-                        if row.get::<_, ContactId>(0)? == ContactId::SELF {
-                            return Ok((self_fp.to_string(), String::new()));
-                        }
-                        let fingerprint = row.get(1)?;
-                        let addr = row.get(2)?;
-                        Ok((fingerprint, addr))
-                    },
-                )
-                .await?;
-            self.sync(context, SyncAction::SetPgpContacts(fingerprint_addrs))
-                .await?;
-        } else {
-            let addrs = context
-                .sql
-                .query_map_vec(
-                    "SELECT c.addr \
-                    FROM contacts c INNER JOIN chats_contacts cc \
-                    ON c.id=cc.contact_id \
-                    WHERE cc.chat_id=? AND cc.add_timestamp >= cc.remove_timestamp",
-                    (self.id,),
-                    |row| {
-                        let addr: String = row.get(0)?;
-                        Ok(addr)
-                    },
-                )
-                .await?;
-            self.sync(context, SyncAction::SetContacts(addrs)).await?;
-        }
+                (self.id,),
+                |row| {
+                    if row.get::<_, ContactId>(0)? == ContactId::SELF {
+                        return Ok((self_fp.to_string(), String::new()));
+                    }
+                    let fingerprint = row.get(1)?;
+                    let addr = row.get(2)?;
+                    Ok((fingerprint, addr))
+                },
+            )
+            .await?;
+        self.sync(context, SyncAction::SetPgpContacts(fingerprint_addrs))
+            .await?;
         Ok(())
     }
 
@@ -2306,10 +2237,7 @@ impl ChatIdBlocked {
             .await?;
 
         let chat = Chat::load_from_db(context, chat_id).await?;
-        if chat.is_encrypted(context).await?
-            && !chat.param.exists(Param::Devicetalk)
-            && !chat.param.exists(Param::Selftalk)
-        {
+        if !chat.param.exists(Param::Devicetalk) && !chat.param.exists(Param::Selftalk) {
             chat_id.add_e2ee_notice(context, now).await?;
         }
 
@@ -2514,9 +2442,18 @@ pub async fn send_msg_sync(context: &Context, chat_id: ChatId, msg: &mut Message
     }
     let mut smtp = crate::smtp::Smtp::new();
     for rowid in rowids {
-        send_msg_to_smtp(context, &mut smtp, rowid)
+        let outcome = send_msg_to_smtp(context, &mut smtp, rowid)
             .await
             .context("failed to send message, queued for later sending")?;
+        // Velta #896: `PermanentReject { code: 0 }` is the bound relay gone.
+        // The queue row is deleted and the message already failed; nothing
+        // is queued for later, so do not claim it was.
+        if !matches!(
+            outcome,
+            crate::smtp::SendOutcome::Sent | crate::smtp::SendOutcome::PermanentReject { code: 0 }
+        ) {
+            bail!("failed to send message, queued for later sending");
+        }
     }
     context.emit_msgs_changed(msg.chat_id, msg.id);
     Ok(msg.id)
@@ -2549,6 +2486,7 @@ async fn prepare_send_msg(
                     SystemMessage::MemberRemovedFromGroup
                         | SystemMessage::SecurejoinMessage
                         | SystemMessage::IrohNodeAddr
+                        | SystemMessage::WebxdcStatusUpdate
                 )
         }
         CantSendReason::MissingKey => msg
@@ -2591,7 +2529,6 @@ async fn prepare_send_msg(
     if msg.state == MessageState::Undefined
         // Legacy SecureJoin "v*-request" messages are unencrypted.
         && msg.param.get_cmd() != SystemMessage::SecurejoinMessage
-        && chat.is_encrypted(context).await?
     {
         msg.param.set_int(Param::GuaranteeE2ee, 1);
         if !msg.id.is_unset() {
@@ -3016,6 +2953,285 @@ pub async fn get_last_message_ids(
         .await?;
     ids.reverse();
     Ok(ids)
+}
+
+/// One visible-message window in `(timestamp, id)` order (#799).
+///
+/// Cuts match the UI `pageBounds` helper: `around_id`, else `after_id`,
+/// else `before_id`, else the newest `limit` rows. An unknown `around_id`
+/// or `before_id` falls back to that newest page. An unknown `after_id`
+/// is an empty page. `from_id` (other anchors unset) is the inclusive
+/// suffix starting at that row, capped at `limit`.
+#[derive(Debug)]
+pub struct ChatHistoryWindow {
+    /// Visible message ids, oldest first.
+    pub ids: Vec<MsgId>,
+    /// Rows exist strictly before this window.
+    pub has_older: bool,
+    /// Rows exist strictly after this window.
+    pub has_newer: bool,
+}
+
+/// See [`ChatHistoryWindow`].
+#[expect(clippy::too_many_arguments)]
+pub async fn get_chat_history_window(
+    context: &Context,
+    chat_id: ChatId,
+    before_id: Option<MsgId>,
+    after_id: Option<MsgId>,
+    around_id: Option<MsgId>,
+    from_id: Option<MsgId>,
+    before: u32,
+    limit: u32,
+) -> Result<ChatHistoryWindow> {
+    let limit = usize::try_from(limit).unwrap_or(2000).clamp(1, 2000);
+    let before = usize::try_from(before).unwrap_or(0);
+    if around_id.is_none() && after_id.is_none() && before_id.is_none() {
+        if let Some(from_id) = from_id {
+            return history_from(context, chat_id, from_id, limit).await;
+        }
+        return history_tail(context, chat_id, limit).await;
+    }
+    if let Some(around_id) = around_id {
+        if let Some((ts, id)) = anchor_pos(context, chat_id, around_id).await? {
+            return history_around(context, chat_id, ts, id, before, limit).await;
+        }
+        return history_tail(context, chat_id, limit).await;
+    }
+    if let Some(after_id) = after_id {
+        if let Some((ts, id)) = anchor_pos(context, chat_id, after_id).await? {
+            return history_after(context, chat_id, ts, id, limit).await;
+        }
+        let has_older = context
+            .sql
+            .exists(
+                "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
+                (chat_id,),
+            )
+            .await?;
+        return Ok(ChatHistoryWindow {
+            ids: Vec::new(),
+            has_older,
+            has_newer: false,
+        });
+    }
+    if let Some(before_id) = before_id {
+        if let Some((ts, id)) = anchor_pos(context, chat_id, before_id).await? {
+            return history_before(context, chat_id, ts, id, limit).await;
+        }
+    }
+    history_tail(context, chat_id, limit).await
+}
+
+async fn anchor_pos(
+    context: &Context,
+    chat_id: ChatId,
+    msg_id: MsgId,
+) -> Result<Option<(i64, i64)>> {
+    context
+        .sql
+        .query_row_optional(
+            "SELECT timestamp, id FROM msgs WHERE id=?1 AND chat_id=?2 AND hidden=0",
+            (msg_id, chat_id),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await
+}
+
+async fn history_tail(
+    context: &Context,
+    chat_id: ChatId,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?2",
+            (chat_id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_older = ids.len() > limit;
+    if has_older {
+        ids.pop();
+    }
+    ids.reverse();
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older,
+        has_newer: false,
+    })
+}
+
+async fn history_before(
+    context: &Context,
+    chat_id: ChatId,
+    ts: i64,
+    id: i64,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_older = ids.len() > limit;
+    if has_older {
+        ids.pop();
+    }
+    ids.reverse();
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older,
+        has_newer: true,
+    })
+}
+
+async fn history_after(
+    context: &Context,
+    chat_id: ChatId,
+    ts: i64,
+    id: i64,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp > ?2 OR (timestamp = ?2 AND id > ?3))
+              ORDER BY timestamp, id
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_newer = ids.len() > limit;
+    if has_newer {
+        ids.pop();
+    }
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older: true,
+        has_newer,
+    })
+}
+
+async fn history_from(
+    context: &Context,
+    chat_id: ChatId,
+    msg_id: MsgId,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let Some((ts, id)) = anchor_pos(context, chat_id, msg_id).await? else {
+        return history_tail(context, chat_id, limit).await;
+    };
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut ids = context
+        .sql
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp > ?2 OR (timestamp = ?2 AND id >= ?3))
+              ORDER BY timestamp, id
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let has_newer = ids.len() > limit;
+    if has_newer {
+        ids.pop();
+    }
+    let has_older = context
+        .sql
+        .exists(
+            "SELECT COUNT(*) FROM msgs
+              WHERE chat_id=?1 AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
+            (chat_id, ts, id),
+        )
+        .await?;
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older,
+        has_newer,
+    })
+}
+
+async fn history_around(
+    context: &Context,
+    chat_id: ChatId,
+    ts: i64,
+    id: i64,
+    before: usize,
+    limit: usize,
+) -> Result<ChatHistoryWindow> {
+    let idx = context
+        .sql
+        .count(
+            "SELECT COUNT(*) FROM msgs
+              WHERE chat_id=?1 AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
+            (chat_id, ts, id),
+        )
+        .await?;
+    let n = context
+        .sql
+        .count(
+            "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
+            (chat_id,),
+        )
+        .await?;
+    let end = n.min(idx.saturating_sub(before).saturating_add(limit));
+    let start = end.saturating_sub(limit);
+    let ids = if start == end {
+        Vec::new()
+    } else {
+        context
+            .sql
+            .query_map_vec(
+                "SELECT id
+                   FROM msgs
+                  WHERE chat_id=?1
+                    AND hidden=0
+                  ORDER BY timestamp, id
+                  LIMIT ?2 OFFSET ?3",
+                (
+                    chat_id,
+                    i64::try_from(end.saturating_sub(start)).unwrap_or(0),
+                    i64::try_from(start).unwrap_or(0),
+                ),
+                |row| Ok(row.get(0)?),
+            )
+            .await?
+    };
+    Ok(ChatHistoryWindow {
+        ids,
+        has_older: start > 0,
+        has_newer: end < n,
+    })
 }
 
 /// Velta patch (#684, #682): the jsonrpc `get_first_unread_message_of_chat`
@@ -3747,16 +3963,10 @@ pub(crate) async fn add_contact_to_chat_ext(
         chat.typ != Chattype::OutBroadcast || contact_id != ContactId::SELF,
         "Cannot add SELF to broadcast channel."
     );
-    match chat.is_encrypted(context).await? {
-        true => ensure!(
-            contact.is_key_contact(),
-            "Only key-contacts can be added to encrypted chats"
-        ),
-        false => ensure!(
-            !contact.is_key_contact(),
-            "Only address-contacts can be added to unencrypted chats"
-        ),
-    }
+    ensure!(
+        contact.is_key_contact(),
+        "Only key-contacts can be added to chats"
+    );
 
     if !chat.is_self_in_chat(context).await? {
         context.emit_event(EventType::ErrorSelfNotInGroup(
@@ -4549,6 +4759,11 @@ pub async fn resend_msg_via(context: &Context, msg_id: MsgId, addr: &str) -> Res
     crate::smtp::velta_resend_via(context, msg_id, addr).await
 }
 
+/// Velta #896: drop this device's relay scores, salt, dwell, and cooldowns.
+pub async fn velta_reset_relay_karma(context: &Context) -> Result<()> {
+    crate::smtp::velta_karma_reset(context).await
+}
+
 /// Resends given messages to a contact with fingerprint `to_fingerprint` or, if it's `None`, to
 /// members of the corresponding chats.
 ///
@@ -4994,48 +5209,6 @@ pub(crate) async fn update_msg_text_and_timestamp(
     Ok(())
 }
 
-/// Set chat contacts by their addresses creating the corresponding contacts if necessary.
-async fn set_contacts_by_addrs(context: &Context, id: ChatId, addrs: &[String]) -> Result<()> {
-    let chat = Chat::load_from_db(context, id).await?;
-    ensure!(
-        !chat.is_encrypted(context).await?,
-        "Cannot add address-contacts to encrypted chat {id}"
-    );
-    ensure!(
-        chat.typ == Chattype::OutBroadcast,
-        "{id} is not a broadcast list",
-    );
-    let mut contacts = BTreeSet::new();
-    for addr in addrs {
-        let contact_addr = ContactAddress::new(addr)?;
-        let contact = Contact::add_or_lookup(context, "", &contact_addr, Origin::Hidden)
-            .await?
-            .0;
-        contacts.insert(contact);
-    }
-    let contacts_old = BTreeSet::<ContactId>::from_iter(get_chat_contacts(context, id).await?);
-    if contacts == contacts_old {
-        return Ok(());
-    }
-    context
-        .sql
-        .transaction(move |transaction| {
-            transaction.execute("DELETE FROM chats_contacts WHERE chat_id=?", (id,))?;
-
-            // We do not care about `add_timestamp` column
-            // because timestamps are not used for broadcast channels.
-            let mut statement = transaction
-                .prepare("INSERT INTO chats_contacts (chat_id, contact_id) VALUES (?, ?)")?;
-            for contact_id in &contacts {
-                statement.execute((id, contact_id))?;
-            }
-            Ok(())
-        })
-        .await?;
-    context.emit_event(EventType::ChatModified(id));
-    Ok(())
-}
-
 /// Set chat contacts by their fingerprints creating the corresponding contacts if necessary.
 ///
 /// `fingerprint_addrs` is a list of pairs of fingerprint and address.
@@ -5045,10 +5218,6 @@ async fn set_contacts_by_fingerprints(
     fingerprint_addrs: &[(String, String)],
 ) -> Result<()> {
     let chat = Chat::load_from_db(context, id).await?;
-    ensure!(
-        chat.is_encrypted(context).await?,
-        "Cannot add key-contacts to unencrypted chat {id}"
-    );
     ensure!(
         matches!(chat.typ, Chattype::Group | Chattype::OutBroadcast),
         "{id} is not a group or broadcast",
@@ -5125,6 +5294,8 @@ pub(crate) enum SyncAction {
     CreateGroupEncrypted(String),
     Rename(String),
     /// Set chat contacts by their addresses.
+    ///
+    /// Deprecated, ignored when received.
     SetContacts(Vec<String>),
     /// Set chat contacts by their fingerprints.
     ///
@@ -5240,7 +5411,10 @@ impl Context {
             SyncAction::SetDescription(to) => {
                 set_chat_description_ext(self, Nosync, chat_id, to).await
             }
-            SyncAction::SetContacts(addrs) => set_contacts_by_addrs(self, chat_id, addrs).await,
+            SyncAction::SetContacts(_addrs) => {
+                // Ignored, we don't have address-contacts anymore.
+                Ok(())
+            }
             SyncAction::SetPgpContacts(fingerprint_addrs) => {
                 set_contacts_by_fingerprints(self, chat_id, fingerprint_addrs).await
             }

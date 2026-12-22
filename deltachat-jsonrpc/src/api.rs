@@ -30,8 +30,8 @@ use deltachat::peer_channels::{
     leave_webxdc_realtime, send_webxdc_realtime_advertisement, send_webxdc_realtime_data,
 };
 use deltachat::qr::{self, Qr};
-use deltachat::qr_code_generator::{create_qr_svg, generate_backup_qr, get_securejoin_qr_svg};
-use deltachat::reaction::{get_msg_reactions, send_reaction};
+use deltachat::qr_code_generator::create_qr_svg;
+use deltachat::reaction::{get_msg_reactions, send_reaction, send_reaction_with_note};
 use deltachat::securejoin;
 use deltachat::stock_str::StockMessage;
 use deltachat::storage_usage::{get_blobdir_storage_usage, get_storage_usage};
@@ -76,6 +76,9 @@ struct AccountState {
     /// If there is currently is a call to [`CommandApi::provide_backup`] this will be
     /// `Some`, otherwise `None`.
     backup_provider_qr: watch::Sender<Option<Qr>>,
+
+    /// The QR for the current [`CommandApi::accept_backup`] call.
+    accept_backup_qr: watch::Sender<Option<Qr>>,
 }
 
 impl Default for AccountState {
@@ -83,6 +86,7 @@ impl Default for AccountState {
         let tx = watch::Sender::new(None);
         Self {
             backup_provider_qr: tx,
+            accept_backup_qr: watch::Sender::new(None),
         }
     }
 }
@@ -153,6 +157,37 @@ impl CommandApi {
             }
         }
     }
+
+    async fn inner_get_accept_backup_qr(&self, account_id: u32) -> Result<Qr> {
+        let mut receiver = self
+            .with_state(account_id, |state| state.accept_backup_qr.subscribe())
+            .await;
+
+        loop {
+            if let Some(qr) = receiver.borrow_and_update().clone() {
+                return Ok(qr);
+            }
+            if receiver.changed().await.is_err() {
+                bail!("No profile being accepted (account state dropped)");
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize, typescript_type_def::TypeDef, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatHistoryPage {
+    pub ids: Vec<u32>,
+    pub messages: HashMap<u32, MessageLoadResult>,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
+#[derive(serde::Serialize, typescript_type_def::TypeDef, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatListPage {
+    pub ids: Vec<u32>,
+    pub items: HashMap<u32, ChatListItemFetchResult>,
 }
 
 #[rpc(all_positional)]
@@ -890,6 +925,46 @@ impl CommandApi {
         Ok(result)
     }
 
+    /// Ids plus chat-list items in one call (#799).
+    ///
+    /// Same load as `get_chatlist_entries` followed by
+    /// `get_chatlist_items_by_entries`. Incremental callers keep those two
+    /// methods and fetch only the ids that changed.
+    async fn get_chatlist_page(
+        &self,
+        account_id: u32,
+        list_flags: Option<u32>,
+        query_string: Option<String>,
+        query_contact_id: Option<u32>,
+    ) -> Result<ChatListPage> {
+        let ctx = self.get_context(account_id).await?;
+        let list = Chatlist::try_load(
+            &ctx,
+            list_flags.unwrap_or(0) as usize,
+            query_string.as_deref(),
+            query_contact_id.map(ContactId::new),
+        )
+        .await?;
+        let mut ids: Vec<u32> = Vec::with_capacity(list.len());
+        for i in 0..list.len() {
+            ids.push(list.get_chat_id(i)?.to_u32());
+        }
+        let mut items: HashMap<u32, ChatListItemFetchResult> = HashMap::with_capacity(ids.len());
+        for &entry in &ids {
+            items.insert(
+                entry,
+                match get_chat_list_item_by_id(&ctx, entry).await {
+                    Ok(res) => res,
+                    Err(err) => ChatListItemFetchResult::Error {
+                        id: entry,
+                        error: format!("{err:#}"),
+                    },
+                },
+            );
+        }
+        Ok(ChatListPage { ids, items })
+    }
+
     // ---------------------------------------------
     //  chat
     // ---------------------------------------------
@@ -966,36 +1041,8 @@ impl CommandApi {
         Ok(qr)
     }
 
-    /// Get QR code (text and SVG) that will offer a SecureJoin invitation.
-    /// The QR code is compatible to the OPENPGP4FPR format
-    /// so that a basic fingerprint comparison also works e.g. with OpenKeychain.
-    ///
-    /// The scanning device will pass the scanned content to `checkQr()` then;
-    /// if `checkQr()` returns `askVerifyContact` or `askVerifyGroup`
-    /// the securejoin protocol can be started using `secure_join()`
-    ///
-    /// @deprecated as of 2026-03; use create_qr_svg(get_chat_securejoin_qr_code()) instead.
-    ///
-    /// chat_id: If set to a group-chat-id,
-    ///     the SecureJoin QR code for the group is returned.
-    ///     If not set, the setup contact QR code is returned.
-    ///     See https://securejoin.delta.chat/ for details about both protocols.
-    ///
-    /// return format: `[code, svg]`
-    async fn get_chat_securejoin_qr_code_svg(
-        &self,
-        account_id: u32,
-        chat_id: Option<u32>,
-    ) -> Result<(String, String)> {
-        let ctx = self.get_context(account_id).await?;
-        let chat = chat_id.map(ChatId::new);
-        let qr = securejoin::get_securejoin_qr(&ctx, chat).await?;
-        let svg = get_securejoin_qr_svg(&ctx, chat).await?;
-        Ok((qr, svg))
-    }
-
     /// Continue the SecureJoin protocol
-    /// started on another device with `get_chat_securejoin_qr_code_svg()`.
+    /// started on another device with `get_chat_securejoin_qr_code()`.
     /// This function is typically called when `check_qr()` returns
     /// type=AskVerifyContact or type=AskVerifyGroup.
     ///
@@ -1487,6 +1534,63 @@ impl CommandApi {
             .into_iter()
             .map(|id| id.to_u32())
             .collect())
+    }
+
+    /// One history window: ids plus the `get_messages` objects (#799).
+    ///
+    /// Anchor order matches UI page bounds (`around_id`, then `after_id`,
+    /// then `before_id`, otherwise the newest `limit`). Unknown `around_id`
+    /// and `before_id` fall back to the newest page. Unknown `after_id` is
+    /// an empty page. `from_id` with the other anchors unset is the inclusive
+    /// suffix from that message. Does not return the chat's full id list.
+    #[expect(clippy::too_many_arguments)]
+    async fn get_chat_history_page(
+        &self,
+        account_id: u32,
+        chat_id: u32,
+        before_id: Option<u32>,
+        after_id: Option<u32>,
+        around_id: Option<u32>,
+        from_id: Option<u32>,
+        before: u32,
+        limit: u32,
+    ) -> Result<ChatHistoryPage> {
+        let ctx = self.get_context(account_id).await?;
+        let some = |id: Option<u32>| id.filter(|id| *id != 0).map(MsgId::new);
+        let window = chat::get_chat_history_window(
+            &ctx,
+            ChatId::new(chat_id),
+            some(before_id),
+            some(after_id),
+            some(around_id),
+            some(from_id),
+            before,
+            limit,
+        )
+        .await?;
+        let mut messages: HashMap<u32, MessageLoadResult> = HashMap::new();
+        for msg_id in &window.ids {
+            let message_id = msg_id.to_u32();
+            let message_result = MessageObject::from_msg_id(&ctx, *msg_id).await;
+            messages.insert(
+                message_id,
+                match message_result {
+                    Ok(Some(message)) => MessageLoadResult::Message(message),
+                    Ok(None) => MessageLoadResult::LoadingError {
+                        error: "Message does not exist".to_string(),
+                    },
+                    Err(error) => MessageLoadResult::LoadingError {
+                        error: format!("{error:#}"),
+                    },
+                },
+            );
+        }
+        Ok(ChatHistoryPage {
+            ids: window.ids.into_iter().map(|id| id.to_u32()).collect(),
+            messages,
+            has_older: window.has_older,
+            has_newer: window.has_newer,
+        })
     }
 
     /// Get all messages belonging to a chat.
@@ -2002,6 +2106,7 @@ impl CommandApi {
     /// Imports contacts from a vCard file located at the given path.
     ///
     /// Returns the ids of created/modified contacts in the order they appear in the vCard.
+    /// Contacts without a valid key are skipped.
     async fn import_vcard(&self, account_id: u32, path: String) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         // Velta patch (#547): seal-aware read — see parse_vcard above.
@@ -2016,6 +2121,7 @@ impl CommandApi {
     /// Imports contacts from a vCard.
     ///
     /// Returns the ids of created/modified contacts in the order they appear in the vCard.
+    /// Contacts without a valid key are skipped.
     async fn import_vcard_contents(&self, account_id: u32, vcard: String) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         Ok(deltachat::contact::import_vcard(&ctx, &vcard)
@@ -2163,30 +2269,6 @@ impl CommandApi {
         qr::format_backup(&qr)
     }
 
-    /// Returns the rendered QR code for the running [`CommandApi::provide_backup`].
-    ///
-    /// This QR code can be used in [`CommandApi::get_backup`] on a second device to
-    /// retrieve the backup and setup this second device.
-    ///
-    /// This call will block until the QR code is ready,
-    /// even if there is no concurrent call to [`CommandApi::provide_backup`],
-    /// but will fail after 60 seconds to avoid deadlocks.
-    ///
-    /// @deprecated as of 2026-03; use `create_qr_svg(get_backup_qr())` instead.
-    ///
-    /// Returns the QR code rendered as an SVG image.
-    async fn get_backup_qr_svg(&self, account_id: u32) -> Result<String> {
-        let ctx = self.get_context(account_id).await?;
-        let qr = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.inner_get_backup_qr(account_id),
-        )
-        .await
-        .context("Backup provider did not start in time")?
-        .context("Failed to get backup QR code")?;
-        generate_backup_qr(&ctx, &qr).await
-    }
-
     /// Renders the given text as a QR code SVG image.
     async fn create_qr_svg(&self, account_id: u32, text: String) -> Result<String> {
         let ctx = self.get_context(account_id).await?;
@@ -2206,6 +2288,68 @@ impl CommandApi {
         let ctx = self.get_context(account_id).await?;
         let qr = qr::check_qr(&ctx, &qr_text).await?;
         imex::get_backup(&ctx, qr).await?;
+        Ok(())
+    }
+
+    /// Listens on this unconfigured account and shows a QR the other device scans
+    /// to push its profile here.
+    ///
+    /// The account must not already be configured. Success or failure is the
+    /// `ImexProgress` event (`1000` or `0`). Returns once a profile has been
+    /// imported, or the process is canceled.
+    ///
+    /// Call [`CommandApi::start_io`] after a successful import.
+    async fn accept_backup(&self, account_id: u32) -> Result<()> {
+        let ctx = self.get_context(account_id).await?;
+        let acceptor = imex::BackupAcceptor::prepare(&ctx).await?;
+        self.with_state(account_id, |state| {
+            state.accept_backup_qr.send_replace(Some(acceptor.qr()));
+        })
+        .await;
+        let res = acceptor.await;
+        self.with_state(account_id, |state| {
+            state.accept_backup_qr.send_replace(None);
+        })
+        .await;
+        res
+    }
+
+    /// Text of the QR for the running [`CommandApi::accept_backup`].
+    ///
+    /// Blocks until the listener is ready, then fails after 60 seconds.
+    async fn get_accept_backup_qr(&self, account_id: u32) -> Result<String> {
+        let qr = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.inner_get_accept_backup_qr(account_id),
+        )
+        .await
+        .context("Accept-backup listener did not start in time")?
+        .context("Failed to get accept-backup QR code")?;
+        qr::format_accept(&qr)
+    }
+
+    /// SVG of the QR for the running [`CommandApi::accept_backup`].
+    async fn get_accept_backup_qr_svg(&self, account_id: u32) -> Result<String> {
+        let ctx = self.get_context(account_id).await?;
+        let qr = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.inner_get_accept_backup_qr(account_id),
+        )
+        .await
+        .context("Accept-backup listener did not start in time")?
+        .context("Failed to get accept-backup QR code")?;
+        let text = qr::format_accept(&qr)?;
+        create_qr_svg(&ctx, &text).await
+    }
+
+    /// Pushes this account's profile to a device showing a DCACCEPT QR.
+    ///
+    /// The account must already be configured. This stops IO while the
+    /// export runs and starts it again afterwards.
+    async fn send_backup(&self, account_id: u32, qr_text: String) -> Result<()> {
+        let ctx = self.get_context(account_id).await?;
+        let qr = qr::check_qr(&ctx, &qr_text).await?;
+        imex::send_backup(&ctx, qr).await?;
         Ok(())
     }
 
@@ -2351,6 +2495,10 @@ impl CommandApi {
     //                   webxdc
     // ---------------------------------------------
 
+    /// Sends a status update for a webxdc instance.
+    ///
+    /// In a broadcast channel, an update sent by a subscriber goes to the channel owner only,
+    /// and its `info`, `document` and `summary` are ignored.
     async fn send_webxdc_status_update(
         &self,
         account_id: u32,
@@ -2593,6 +2741,12 @@ impl CommandApi {
         chat::resend_msg_via(&ctx, MsgId::new(message_id), &addr).await
     }
 
+    /// Velta #896: delete this device's relay scores and network salt.
+    async fn reset_relay_karma(&self, account_id: u32) -> Result<()> {
+        let ctx = self.get_context(account_id).await?;
+        chat::velta_reset_relay_karma(&ctx).await
+    }
+
     /// @deprecated as of 2026-04; use `send_msg` with `Viewtype::Sticker` instead.
     async fn send_sticker(
         &self,
@@ -2623,6 +2777,25 @@ impl CommandApi {
     ) -> Result<u32> {
         let ctx = self.get_context(account_id).await?;
         let message_id = send_reaction(&ctx, MsgId::new(message_id), &reaction.join(" ")).await?;
+        Ok(message_id.to_u32())
+    }
+
+    /// Velta patch (#852): sends a reaction with an optional short text note.
+    async fn send_reaction_with_note(
+        &self,
+        account_id: u32,
+        message_id: u32,
+        reaction: Vec<String>,
+        note: Option<String>,
+    ) -> Result<u32> {
+        let ctx = self.get_context(account_id).await?;
+        let message_id = send_reaction_with_note(
+            &ctx,
+            MsgId::new(message_id),
+            &reaction.join(" "),
+            note.as_deref(),
+        )
+        .await?;
         Ok(message_id.to_u32())
     }
 

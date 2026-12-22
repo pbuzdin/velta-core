@@ -32,7 +32,7 @@ use crate::tools::{
 mod transfer;
 
 pub(crate) use transfer::maybe_readd_backup_transfer_msg;
-pub use transfer::{BackupProvider, get_backup};
+pub use transfer::{BackupAcceptor, BackupProvider, get_backup, send_backup};
 
 // Name of the database file in the backup.
 const DBFILE_BACKUP_NAME: &str = "dc_database_backup.sqlite";
@@ -813,6 +813,10 @@ async fn export_database(context: &Context, dest: &Path, passphrase: String) -> 
                 .ok();
             conn.execute("ATTACH DATABASE ? AS backup KEY ?", (dest, passphrase))
                 .context("failed to attach backup database")?;
+            // The export goes to a temporary file, which needs no journal and no syncs;
+            // sqlcipher_export() would otherwise sync after each of its statements.
+            conn.execute_batch("PRAGMA backup.journal_mode=OFF; PRAGMA backup.synchronous=OFF")
+                .ok();
             let res = conn
                 .query_row("SELECT sqlcipher_export('backup')", [], |_row| Ok(()))
                 .context("failed to export to attached backup database");
@@ -826,8 +830,10 @@ async fn export_database(context: &Context, dest: &Path, passphrase: String) -> 
             // reversible for an IPv4. Neither leaves in a backup.
             conn.execute("DROP TABLE IF EXISTS backup.velta_smtp_karma", [])
                 .context("failed to drop relay karma from backup")?;
+            conn.execute("DROP TABLE IF EXISTS backup.velta_smtp_cooldown", [])
+                .context("failed to drop relay cooldown from backup")?;
             conn.execute(
-                "DELETE FROM backup.config                  WHERE keyname IN ('ui.velta.karma_salt', 'ui.velta.karma')",
+                "DELETE FROM backup.config                  WHERE keyname IN ('ui.velta.karma_salt', 'ui.velta.karma', 'ui.velta.karma_stick')",
                 [],
             )
             .context("failed to drop relay karma config from backup")?;

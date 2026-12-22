@@ -93,9 +93,20 @@ impl Summary {
             // sorting and therefore date is still the one of the last message,
             // the reaction is more sth. that overlays temporarily.
             let summary = reaction_msg.get_summary_text_without_prefix(context).await;
+            // Velta patch (#852): carry the optional short text note in the chatlist reaction preview.
+            let reaction_display = match crate::reaction::get_msg_reaction_note(
+                context,
+                reaction_msg.id,
+                reaction_contact_id,
+            )
+            .await?
+            {
+                Some(note) => format!("{reaction} — {note}"),
+                None => reaction,
+            };
             return Ok(Summary {
                 prefix: None,
-                text: msg_reacted(context, reaction_contact_id, &reaction, &summary).await,
+                text: msg_reacted(context, reaction_contact_id, &reaction_display, &summary).await,
                 timestamp: msg.get_timestamp(), // message timestamp (not reaction) to make timestamps more consistent with chats ordering
                 state: msg.state, // message state (not reaction) - indicating if it was me sending the last message
             });
@@ -352,6 +363,8 @@ mod tests {
 
     use super::*;
     use crate::chat::ChatId;
+    use crate::config::Config;
+    use crate::contact::make_vcard;
     use crate::param::Param;
     use crate::test_utils::TestContext;
 
@@ -504,18 +517,14 @@ mod tests {
         msg.set_text(some_text.clone());
         assert_summary_texts(&msg, ctx, "📎 foo.vcf \u{2013} bla bla").await;
 
+        ctx.set_config(Config::Displayname, Some("Alice Wonderland"))
+            .await
+            .unwrap();
+        let vcard = make_vcard(ctx, &[ContactId::SELF]).await.unwrap();
         for vt in [Viewtype::Vcard, Viewtype::File] {
             let mut msg = Message::new(vt);
-            msg.set_file_from_bytes(
-                ctx,
-                "alice.vcf",
-                b"BEGIN:VCARD\n\
-                  VERSION:4.0\n\
-                  FN:Alice Wonderland\n\
-                  EMAIL;TYPE=work:alice@example.org\n\
-                  END:VCARD",
-            )
-            .unwrap();
+            msg.set_file_from_bytes(ctx, "alice.vcf", vcard.as_bytes())
+                .unwrap();
             chat_id.set_draft(ctx, Some(&mut msg)).await.unwrap();
             assert_eq!(msg.viewtype, Viewtype::Vcard);
             assert_summary_texts(&msg, ctx, "👤 Alice Wonderland").await;
