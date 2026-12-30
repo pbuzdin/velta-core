@@ -190,6 +190,13 @@ pub struct ChatListPage {
     pub items: HashMap<u32, ChatListItemFetchResult>,
 }
 
+#[derive(serde::Serialize, typescript_type_def::TypeDef, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageIndex {
+    pub index: Option<u32>,
+    pub count: u32,
+}
+
 #[rpc(all_positional)]
 impl CommandApi {
     /// Test function.
@@ -1529,11 +1536,38 @@ impl CommandApi {
         limit: u32,
     ) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
-        Ok(chat::get_last_message_ids(&ctx, ChatId::new(chat_id), limit)
-            .await?
-            .into_iter()
-            .map(|id| id.to_u32())
-            .collect())
+        Ok(
+            chat::get_last_message_ids(&ctx, ChatId::new(chat_id), limit)
+                .await?
+                .into_iter()
+                .map(|id| id.to_u32())
+                .collect(),
+        )
+    }
+
+    /// Index of a message in its chat's `(timestamp, id)` order, plus the
+    /// chat's visible message count (#1011). `index` is null when the
+    /// message is not a visible row of the chat.
+    async fn get_chat_message_index(
+        &self,
+        account_id: u32,
+        chat_id: u32,
+        msg_id: u32,
+    ) -> Result<ChatMessageIndex> {
+        let ctx = self.get_context(account_id).await?;
+        let (index, count) =
+            chat::get_chat_message_index(&ctx, ChatId::new(chat_id), MsgId::new(msg_id)).await?;
+        Ok(ChatMessageIndex {
+            index: index.map(|i| u32::try_from(i).unwrap_or(u32::MAX)),
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Stored attachment bytes of a chat, the sum of the `fileBytes` that
+    /// `get_messages` reports for its visible messages (#1011).
+    async fn get_chat_storage_bytes(&self, account_id: u32, chat_id: u32) -> Result<u64> {
+        let ctx = self.get_context(account_id).await?;
+        chat::get_chat_storage_bytes(&ctx, ChatId::new(chat_id)).await
     }
 
     /// One history window: ids plus the `get_messages` objects (#799).
@@ -1776,6 +1810,31 @@ impl CommandApi {
     async fn get_message_info(&self, account_id: u32, message_id: u32) -> Result<String> {
         let ctx = self.get_context(account_id).await?;
         MsgId::new(message_id).get_info(&ctx).await
+    }
+
+    /// Velta #924: short cross-device reference of a message, the 8 hex
+    /// chars of a "#V<8hex>" message mention. `null` when the message has
+    /// no RFC 5322 Message-ID or does not exist.
+    async fn get_message_ref(&self, account_id: u32, msg_id: u32) -> Result<Option<String>> {
+        let ctx = self.get_context(account_id).await?;
+        message::get_message_ref(&ctx, MsgId::new(msg_id)).await
+    }
+
+    /// Velta #924: local id of the message in `chat_id` whose reference
+    /// (`#V<8hex>`, case-insensitive; legacy `#m` also accepted) matches,
+    /// or `null`. Only messages of that chat are considered.
+    async fn find_message_by_ref(
+        &self,
+        account_id: u32,
+        chat_id: u32,
+        ref_hex: String,
+    ) -> Result<Option<u32>> {
+        let ctx = self.get_context(account_id).await?;
+        Ok(
+            message::find_message_by_ref(&ctx, ChatId::new(chat_id), &ref_hex)
+                .await?
+                .map(|id| id.to_u32()),
+        )
     }
 
     /// Returns additional information for single message.
@@ -2090,9 +2149,7 @@ impl CommandApi {
         let vcard = match self.get_selected_account_id().await {
             Some(id) => {
                 let ctx = self.get_context(id).await?;
-                String::from_utf8(
-                    deltachat::blob::open_blob(&ctx, Path::new(&path))?.read_all()?,
-                )?
+                String::from_utf8(deltachat::blob::open_blob(&ctx, Path::new(&path))?.read_all()?)?
             }
             // No selected account: no sealing either (headless/tests).
             None => str::from_utf8(&fs::read(Path::new(&path)).await?)?.to_string(),
@@ -2110,7 +2167,8 @@ impl CommandApi {
     async fn import_vcard(&self, account_id: u32, path: String) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         // Velta patch (#547): seal-aware read — see parse_vcard above.
-        let vcard = String::from_utf8(deltachat::blob::open_blob(&ctx, Path::new(&path))?.read_all()?)?;
+        let vcard =
+            String::from_utf8(deltachat::blob::open_blob(&ctx, Path::new(&path))?.read_all()?)?;
         Ok(deltachat::contact::import_vcard(&ctx, &vcard)
             .await?
             .into_iter()
@@ -2780,7 +2838,7 @@ impl CommandApi {
         Ok(message_id.to_u32())
     }
 
-    /// Velta patch (#852): sends a reaction with an optional short text note.
+    /// Velta patch (#852): sends an RFC 9078 reaction chip with an optional short text note (<= 29 UTF-8 bytes).
     async fn send_reaction_with_note(
         &self,
         account_id: u32,

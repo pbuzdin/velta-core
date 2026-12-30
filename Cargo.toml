@@ -42,7 +42,7 @@ deltachat_derive = { path = "./deltachat_derive" }
 deltachat-contact-tools = { workspace = true }
 format-flowed = { path = "./format-flowed" }
 ratelimit = { path = "./deltachat-ratelimit" }
-velta-attachment = { path = "../packages/attachment-crypto" }
+velta-attachment = { path = "./attachment-crypto" }
 
 anyhow = { workspace = true }
 async-broadcast = "0.7.2"
@@ -139,6 +139,7 @@ members = [
   "deltachat-contact-tools",
   "fuzz",
 ]
+exclude = ["attachment-crypto"]
 
 [[bench]]
 name = "create_account"

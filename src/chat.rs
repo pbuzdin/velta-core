@@ -2769,7 +2769,9 @@ pub async fn send_edit_request(context: &Context, msg_id: MsgId, new_text: Strin
         "Can edit only own messages"
     );
     ensure!(!original_msg.is_info(), "Cannot edit info messages");
-    ensure!(!original_msg.has_html(), "Cannot edit HTML messages");
+    // Velta #1095: display truncation (truncated_text) leaves full text in
+    // original_msg.text; block only HTML-modified mail (mime_modified).
+    ensure!(!original_msg.mime_modified, "Cannot edit HTML messages");
     ensure!(original_msg.viewtype != Viewtype::Call, "Cannot edit calls");
     ensure!(
         !original_msg.text.is_empty(), // avoid complexity in UI element changes. focus is typos and rewordings
@@ -2953,6 +2955,75 @@ pub async fn get_last_message_ids(
         .await?;
     ids.reverse();
     Ok(ids)
+}
+
+/// Position of a visible message in its chat's `(timestamp, id)` order,
+/// plus the chat's visible message count (#1011).
+///
+/// `index` is `None` when the message is not a visible row of this chat.
+/// The order is the one `get_chat_msgs` returns, so the index equals
+/// `get_message_ids(..).position(id)` without building that list.
+pub async fn get_chat_message_index(
+    context: &Context,
+    chat_id: ChatId,
+    msg_id: MsgId,
+) -> Result<(Option<usize>, usize)> {
+    let count = context
+        .sql
+        .count(
+            "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
+            (chat_id,),
+        )
+        .await?;
+    let Some((ts, id)) = context
+        .sql
+        .query_row_optional(
+            "SELECT timestamp, id FROM msgs WHERE id=?1 AND chat_id=?2 AND hidden=0",
+            (msg_id, chat_id),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .await?
+    else {
+        return Ok((None, count));
+    };
+    let index = context
+        .sql
+        .count(
+            "SELECT COUNT(*) FROM msgs
+              WHERE chat_id=?1 AND hidden=0
+                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
+            (chat_id, ts, id),
+        )
+        .await?;
+    Ok((Some(index), count))
+}
+
+/// Stored attachment bytes of a chat's visible messages (#1011).
+///
+/// Sums the same `fileBytes` that `get_messages` reports for each message
+/// (`Message::get_filebytes`): the file size on disk, or the announced size
+/// of a message that is not fully downloaded. A message whose size cannot
+/// be read is skipped, as `get_messages` reports it as a loading error and
+/// callers drop it.
+pub async fn get_chat_storage_bytes(context: &Context, chat_id: ChatId) -> Result<u64> {
+    let ids: Vec<MsgId> = context
+        .sql
+        .query_map_vec(
+            "SELECT id FROM msgs WHERE chat_id=?1 AND hidden=0",
+            (chat_id,),
+            |row| Ok(row.get(0)?),
+        )
+        .await?;
+    let mut total: u64 = 0;
+    for msg_id in ids {
+        let Ok(message) = Message::load_from_db(context, msg_id).await else {
+            continue;
+        };
+        if let Ok(Some(bytes)) = message.get_filebytes(context).await {
+            total = total.saturating_add(bytes);
+        }
+    }
+    Ok(total)
 }
 
 /// One visible-message window in `(timestamp, id)` order (#799).

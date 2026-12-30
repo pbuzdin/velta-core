@@ -1328,6 +1328,403 @@ async fn test_velta_karma_stick_restores_dwell() -> Result<()> {
     Ok(())
 }
 
+/// Points the only transport of `t` at plaintext servers on localhost.
+async fn velta_use_local_servers(t: &TestContext, imap_port: u16, smtp_port: u16) -> Result<()> {
+    let server = |port: u16| {
+        format!(
+            r#"[{{"connection":{{"host":"127.0.0.1","port":{port},"security":"Plain"}},"user":"u"}}]"#
+        )
+    };
+    t.sql
+        .execute(
+            "UPDATE transports SET configured_param=\
+             json_set(configured_param, '$.imap', json(?1), '$.smtp', json(?2))",
+            (server(imap_port), server(smtp_port)),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Minimal SMTP server that accepts everything. Returns the port and the
+/// number of messages it took.
+async fn velta_smtp_server() -> Result<(u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut stream = tokio::io::BufStream::new(stream);
+                let mut reply = "220 ready\r\n";
+                let mut in_data = false;
+                loop {
+                    if stream.write_all(reply.as_bytes()).await.is_err()
+                        || stream.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    let mut line = String::new();
+                    if !matches!(stream.read_line(&mut line).await, Ok(n) if n > 0) {
+                        return;
+                    }
+                    reply = if in_data {
+                        if line != ".\r\n" {
+                            ""
+                        } else {
+                            in_data = false;
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            "250 OK\r\n"
+                        }
+                    } else if line.starts_with("EHLO") {
+                        "250-localhost\r\n250 AUTH PLAIN\r\n"
+                    } else if line.starts_with("AUTH") {
+                        "235 OK\r\n"
+                    } else if line.starts_with("DATA") {
+                        in_data = true;
+                        "354 go\r\n"
+                    } else {
+                        "250 OK\r\n"
+                    };
+                }
+            });
+        }
+    });
+    Ok((port, taken))
+}
+
+/// Velta #898: a pass that is skipped because every IMAP connection is in
+/// error must come back while something is queued. `Ok` puts the SMTP loop
+/// to sleep without a timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_known_offline_defers_queued_mail() -> Result<()> {
+    let mut tcm = TestContextManager::new();
+    let alice = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat_id = alice.create_chat_id(bob).await;
+    let store = crate::scheduler::ConnectivityStore::default();
+    store.set_err(alice, "down".to_string());
+    *alice.connectivities.lock() = vec![store];
+    assert!(alice.velta_known_offline());
+
+    // Nothing is queued: nothing to come back for.
+    let mut smtp = super::Smtp::new();
+    super::send_smtp_messages(alice, &mut smtp).await?;
+
+    let deferred = |res: Result<()>| {
+        res.err()
+            .and_then(|err| err.downcast_ref::<super::VeltaDeferred>().map(|w| w.0))
+    };
+    // Each of the queues on its own keeps the timer.
+    for insert in [
+        "INSERT INTO smtp_mdns (msg_id, from_id, rfc724_mid) VALUES (1, 1, 'a@b')",
+        "INSERT INTO multi_device_sync (item) VALUES ('x')",
+        "INSERT INTO smtp_status_updates (msg_id, first_serial, last_serial, descr) \
+         SELECT id, 1, 1, '' FROM msgs LIMIT 1",
+    ] {
+        assert_eq!(alice.sql.execute(insert, ()).await?, 1, "{insert}");
+        assert_eq!(
+            deferred(super::send_smtp_messages(alice, &mut smtp).await),
+            Some(30),
+            "{insert}"
+        );
+        for table in ["smtp_mdns", "multi_device_sync", "smtp_status_updates"] {
+            alice
+                .sql
+                .execute(&format!("DELETE FROM {table}"), ())
+                .await?;
+        }
+    }
+
+    let mut msg = crate::message::Message::new_text("hi".to_string());
+    crate::chat::send_msg(alice, chat_id, &mut msg).await?;
+    assert_eq!(
+        deferred(super::send_smtp_messages(alice, &mut smtp).await),
+        Some(30)
+    );
+    // Nothing was dialed, and the message is still queued.
+    assert_eq!(smtp.velta_connect_attempts, 0);
+    assert!(super::msg_has_pending_smtp_job(alice, msg.id).await?);
+    Ok(())
+}
+
+/// Velta #898: a message queued while every IMAP connection is in error is
+/// sent as soon as IMAP is back, without `maybe_network` and before the
+/// 30 s timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_imap_reconnect_wakes_smtp() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let mut tcm = TestContextManager::new();
+    let alice = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat_id = alice.create_chat_id(bob).await;
+
+    // While down, the IMAP server drops connections before the greeting.
+    // While up, it accepts the login and then stays silent.
+    let imap_up = std::sync::Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let imap_port = listener.local_addr()?.port();
+    let up = imap_up.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            if !up.load(Ordering::SeqCst) {
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut stream = tokio::io::BufStream::new(stream);
+                stream.write_all(b"* OK ready\r\n").await.ok();
+                stream.flush().await.ok();
+                let mut line = String::new();
+                while matches!(stream.read_line(&mut line).await, Ok(n) if n > 0) {
+                    if let Some((tag, _)) = line.split_once(" LOGIN ") {
+                        let ok = format!("{tag} OK [CAPABILITY IMAP4rev1] done\r\n");
+                        stream.write_all(ok.as_bytes()).await.ok();
+                        stream.flush().await.ok();
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    let (smtp_port, taken) = velta_smtp_server().await?;
+    velta_use_local_servers(alice, imap_port, smtp_port).await?;
+
+    alice.start_io().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !alice.velta_known_offline() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    let mut msg = crate::message::Message::new_text("hi".to_string());
+    crate::chat::send_msg(alice, chat_id, &mut msg).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(taken.load(Ordering::SeqCst), 0);
+
+    // Only IMAP is told to skip its own reconnect delay.
+    imap_up.store(true, Ordering::SeqCst);
+    alice.scheduler.interrupt_inbox().await;
+    let sent = tokio::time::timeout(Duration::from_secs(15), async {
+        while taken.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    alice.stop_io().await;
+    assert!(sent.is_ok(), "SMTP was not woken by the IMAP reconnect");
+    alice.assert_warns_or_errors(&["IMAP"]).await;
+    Ok(())
+}
+
+/// Velta #898: a row that fails locally after the connect (here it does not
+/// load) moves its own counter and backs off. The rows behind it are sent,
+/// and the message fails once the time budget is spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_local_failure_does_not_block_the_queue() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let mut tcm = TestContextManager::new();
+    let alice = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat_id = alice.create_chat_id(bob).await;
+    let (smtp_port, taken) = velta_smtp_server().await?;
+    velta_use_local_servers(alice, 1, smtp_port).await?;
+
+    let mut bad = crate::message::Message::new_text("bad".to_string());
+    crate::chat::send_msg(alice, chat_id, &mut bad).await?;
+    let mut good = crate::message::Message::new_text("good".to_string());
+    crate::chat::send_msg(alice, chat_id, &mut good).await?;
+    // `load_queued_mail` refuses an unencrypted row with a shared secret.
+    alice
+        .sql
+        .execute(
+            "UPDATE smtp2 SET is_encrypted=0, shared_secret='x' WHERE msg_id=?",
+            (bad.id,),
+        )
+        .await?;
+
+    let mut smtp = super::Smtp::new();
+    let wait = super::send_smtp_messages(alice, &mut smtp)
+        .await
+        .unwrap_err();
+    assert!(wait.is::<super::VeltaDeferred>(), "{wait:#}");
+    alice.assert_warn("Invalid encryption in smtp2 row").await;
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+    let good = crate::message::Message::load_from_db(alice, good.id).await?;
+    assert_eq!(good.state, crate::message::MessageState::OutDelivered);
+
+    // The bad row waits for its own backoff and is still pending.
+    let (fails, kind): (i64, String) = alice
+        .sql
+        .query_row(
+            "SELECT reject_failures, last_error_kind FROM smtp2 WHERE msg_id=?",
+            (bad.id,),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await?;
+    assert_eq!((fails, kind.as_str()), (1, "local"));
+    assert!(
+        super::velta_due_smtp_ids(alice, crate::tools::time())
+            .await?
+            .is_empty()
+    );
+    let bad = crate::message::Message::load_from_db(alice, bad.id).await?;
+    assert_eq!(bad.state, crate::message::MessageState::OutPending);
+
+    // Budget spent: the row goes and the message fails.
+    alice
+        .sql
+        .execute(
+            "UPDATE smtp2 SET next_attempt_at=0, first_queued_at=? WHERE msg_id=?",
+            (
+                crate::tools::time() - super::VELTA_RETRY_BUDGET_SECS - 5,
+                bad.id,
+            ),
+        )
+        .await?;
+    super::send_smtp_messages(alice, &mut smtp).await?;
+    alice.assert_warn("Invalid encryption in smtp2 row").await;
+    alice
+        .assert_warn("Number of retries exceeded the limit.")
+        .await;
+    assert!(!super::msg_has_pending_smtp_job(alice, bad.id).await?);
+    let bad = crate::message::Message::load_from_db(alice, bad.id).await?;
+    assert_eq!(bad.state, crate::message::MessageState::OutFailed);
+    Ok(())
+}
+
+/// Velta #898: the retry columns of `smtp2` are added together. A database
+/// where an earlier version was stopped after any of the six gets the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_retry_cols_complete_a_partial_upgrade() -> Result<()> {
+    let cols = [
+        "connect_failures_bound INTEGER NOT NULL DEFAULT 0",
+        "reject_failures INTEGER NOT NULL DEFAULT 0",
+        "first_queued_at INTEGER NOT NULL DEFAULT 0",
+        "next_attempt_at INTEGER NOT NULL DEFAULT 0",
+        "last_error_kind TEXT NOT NULL DEFAULT ''",
+        "dup_possible INTEGER NOT NULL DEFAULT 0",
+    ];
+    let t = &TestContext::new_alice().await;
+    for done in 0..=cols.len() {
+        for col in &cols[..done] {
+            t.sql
+                .execute(&format!("ALTER TABLE smtp2 ADD COLUMN {col}"), ())
+                .await?;
+        }
+        // The SMTP loop and a retry from the UI may get here together.
+        let (a, b) = tokio::join!(
+            super::velta_due_smtp_ids(t, 0),
+            super::velta_due_smtp_ids(t, 0)
+        );
+        assert!(a.is_ok(), "{done} columns present: {a:?}");
+        assert!(b.is_ok(), "{done} columns present: {b:?}");
+        for col in cols {
+            let name = col.split(' ').next().unwrap();
+            assert!(
+                t.sql.col_exists("smtp2", name).await?,
+                "{done} columns present: no {name}"
+            );
+            t.sql
+                .execute(&format!("ALTER TABLE smtp2 DROP COLUMN {name}"), ())
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Velta #898: SMTP is down while IMAP is up. One pass dials each relay once,
+/// however many rows wait, and the pause grows with the outage up to a cap.
+/// A bound row still gets its own attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_smtp_outage_dials_once_per_pass() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let mut tcm = TestContextManager::new();
+    let alice = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat_id = alice.create_chat_id(bob).await;
+    transport::add_pseudo_transport(alice, "bar@example.net").await?;
+
+    // The SMTP server drops connections before the greeting.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let down_port = listener.local_addr()?.port();
+    let dials = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = dials.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    velta_use_local_servers(alice, 1, down_port).await?;
+    let store = crate::scheduler::ConnectivityStore::default();
+    store.set_idle(alice);
+    *alice.connectivities.lock() = vec![store];
+
+    for text in ["one", "two", "three"] {
+        let mut msg = crate::message::Message::new_text(text.to_string());
+        crate::chat::send_msg(alice, chat_id, &mut msg).await?;
+    }
+    let mdn = "INSERT INTO smtp_mdns (msg_id, from_id, rfc724_mid) VALUES (1, 1, 'a@b')";
+    alice.sql.execute(mdn, ()).await?;
+
+    let mut smtp = super::Smtp::new();
+    let wait = async |smtp: &mut super::Smtp| {
+        let err = super::send_smtp_messages(alice, smtp).await.unwrap_err();
+        err.downcast_ref::<super::VeltaDeferred>().map(|w| w.0)
+    };
+    // Two relays, one dial each. The read receipt does not dial again.
+    let first = wait(&mut smtp).await;
+    assert_eq!(dials.swap(0, Ordering::SeqCst), 2);
+    assert_eq!(first, Some(30));
+
+    // Woken early: the pause does not grow by the number of passes.
+    assert_eq!(wait(&mut smtp).await, Some(30));
+    crate::tools::SystemTime::shift(Duration::from_secs(100));
+    assert!(matches!(wait(&mut smtp).await, Some(100..130)));
+    crate::tools::SystemTime::shift(Duration::from_secs(3600));
+    assert_eq!(wait(&mut smtp).await, Some(600));
+    assert_eq!(dials.swap(0, Ordering::SeqCst), 6);
+
+    // A bound row behind them has its own counter, and its backoff is the
+    // earlier wake.
+    let mut bound = crate::message::Message::new_text("bound".to_string());
+    crate::chat::send_msg(alice, chat_id, &mut bound).await?;
+    bound
+        .param
+        .set(crate::param::Param::VeltaSmtpBind, "bar@example.net");
+    bound.update_param(alice).await?;
+    assert!(matches!(wait(&mut smtp).await, Some(1..30)));
+    assert_eq!(dials.swap(0, Ordering::SeqCst), 3);
+    let fails = "SELECT connect_failures_bound FROM smtp2 WHERE msg_id=?";
+    assert_eq!(alice.sql.count(fails, (bound.id,)).await?, 1);
+
+    // SMTP is back: everything goes out in one pass.
+    alice.sql.execute("DELETE FROM smtp_mdns", ()).await?;
+    crate::tools::SystemTime::shift(Duration::from_secs(60));
+    let (smtp_port, taken) = velta_smtp_server().await?;
+    velta_use_local_servers(alice, 1, smtp_port).await?;
+    super::send_smtp_messages(alice, &mut smtp).await?;
+    assert_eq!(taken.load(Ordering::SeqCst), 4);
+
+    // The next outage starts from the short pause.
+    smtp.disconnect();
+    velta_use_local_servers(alice, 1, down_port).await?;
+    let mut msg = crate::message::Message::new_text("next".to_string());
+    crate::chat::send_msg(alice, chat_id, &mut msg).await?;
+    assert_eq!(wait(&mut smtp).await, Some(30));
+    alice.assert_warns_or_errors(&["SMTP"]).await;
+    Ok(())
+}
+
 async fn sorted_transport_ids(t: &TestContext) -> Result<Vec<u32>> {
     let transports = super::sorted_transports(t).await?;
     Ok(transports
@@ -1382,5 +1779,90 @@ async fn test_smtp_candidates() -> Result<()> {
     super::record_failure(t, 2).await?;
     assert_eq!(sorted_transport_ids(t).await?, [1, 4, 3, 2]);
 
+    Ok(())
+}
+
+/// Velta #1122: errno-101 class connect errors weigh by io::ErrorKind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_karma_weight_network_unreachable() -> Result<()> {
+    for kind in [
+        std::io::ErrorKind::NetworkUnreachable,
+        std::io::ErrorKind::HostUnreachable,
+    ] {
+        let err = anyhow::Error::from(std::io::Error::new(kind, "os error 101"));
+        assert_eq!(
+            super::velta_karma_weight_connect(&err),
+            Some(super::VELTA_KARMA_MED),
+            "{kind:?} must weigh like a timeout"
+        );
+    }
+    Ok(())
+}
+
+/// Velta #1122: other-relay retry skips cooled relays with fallback, and a
+/// cooled relay stays in velta_send_candidates so bound rows never fail early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_other_relay_skips_cooled() -> Result<()> {
+    let mut tcm = TestContextManager::new();
+    let t = &tcm.unconfigured().await;
+    transport::add_pseudo_transport(t, "foo@example.net").await?;
+    transport::add_pseudo_transport(t, "bar@example.net").await?;
+    transport::add_pseudo_transport(t, "baz@example.net").await?;
+
+    let cands = super::velta_send_candidates(t).await?;
+    let id_of = |addr: &str| {
+        cands
+            .iter()
+            .find(|(_, lp)| lp.addr == addr)
+            .map(|(id, _)| *id)
+            .unwrap()
+    };
+    assert_eq!(
+        super::velta_other_relay(t, Some("foo@example.net")).await?,
+        "bar@example.net"
+    );
+
+    super::velta_karma_cool(t, id_of("bar@example.net")).await?;
+    assert_eq!(
+        super::velta_other_relay(t, Some("foo@example.net")).await?,
+        "baz@example.net"
+    );
+    assert_eq!(
+        super::velta_other_relay(t, None).await?,
+        "baz@example.net",
+        "None skips first candidate foo, then cooled bar is skipped"
+    );
+    assert!(
+        super::velta_send_candidates(t)
+            .await?
+            .iter()
+            .any(|(_, lp)| lp.addr == "bar@example.net"),
+        "cooled relay stays in velta_send_candidates for bound availability"
+    );
+
+    super::velta_karma_cool(t, id_of("baz@example.net")).await?;
+    assert_eq!(
+        super::velta_other_relay(t, Some("foo@example.net")).await?,
+        "bar@example.net",
+        "when every remaining candidate is cooled, fall back to non-empty list"
+    );
+    Ok(())
+}
+
+/// Velta #1122: backoff expiry never drops a healthy live bound connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_velta_reconnect_for_pin_keeps_live_bound() -> Result<()> {
+    let now = crate::tools::Time::now();
+    let long_ago = now - super::VELTA_PIN_BACKOFF - std::time::Duration::from_secs(1);
+    let mut failed = std::collections::BTreeMap::new();
+
+    assert!(super::velta_reconnect_for_pin(2, 1, &failed));
+    assert!(!super::velta_reconnect_for_pin(2, 2, &failed));
+
+    failed.insert(2, now);
+    assert!(!super::velta_reconnect_for_pin(2, 1, &failed));
+
+    failed.insert(2, long_ago);
+    assert!(!super::velta_reconnect_for_pin(2, 1, &failed));
     Ok(())
 }
