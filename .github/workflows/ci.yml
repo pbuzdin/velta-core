@@ -383,6 +383,9 @@ jobs:
 
   rpc_python_tests:
     name: JSON-RPC Python tests
+    # Online suite requires a CI chatmail domain with ci-* account provisioning
+    # (upstream runs on merl1); skip on runners without CHATMAIL_DOMAIN vars set.
+    if: ${{ vars.CHATMAIL_DOMAIN != '' || vars.LINUX_CHATMAIL_DOMAIN != '' }}
     needs: ["python_lint", "rpc_server"]
     strategy:
       fail-fast: false
