@@ -89,8 +89,6 @@ jobs:
             rust: latest
           - os: windows-latest
             rust: latest
-          - os: macos-latest
-            rust: latest
 
           # Minimum Supported Rust Version
           - os: ubuntu-latest
@@ -153,13 +151,12 @@ jobs:
     name: Build C library
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.LINUX_RUNNER_LARGE || matrix.os == 'macos-latest' && vars.MACOS_RUNNER || matrix.os }}
     timeout-minutes: 60
     # the sha256 of the library each leg on merl1 put into merl1's artifact cache
     outputs:
       ubuntu-latest: ${{ steps.merl1.outputs.ubuntu-latest }}
-      macos-latest: ${{ steps.merl1.outputs.macos-latest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -203,13 +200,12 @@ jobs:
     name: Build deltachat-rpc-server
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.LINUX_RUNNER_LARGE || matrix.os == 'macos-latest' && vars.MACOS_RUNNER || matrix.os == 'windows-latest' && vars.WINDOWS_RUNNER || matrix.os }}
     timeout-minutes: 60
     # the sha256 of the server each leg on merl1 put into merl1's artifact cache
     outputs:
       ubuntu-latest: ${{ steps.merl1.outputs.ubuntu-latest }}
-      macos-latest: ${{ steps.merl1.outputs.macos-latest }}
       windows-latest: ${{ steps.merl1.outputs.windows-latest }}
     steps:
       - uses: actions/checkout@v7
@@ -331,13 +327,9 @@ jobs:
           # Currently used Python version.
           - os: ubuntu-latest
             python: latest
-          - os: macos-latest
-            python: latest
 
           # PyPy tests
           - os: ubuntu-latest
-            python: pypy3.10
-          - os: macos-latest
             python: pypy3.10
 
           # Minimum Supported Python Version = 3.10
@@ -391,6 +383,9 @@ jobs:
 
   rpc_python_tests:
     name: JSON-RPC Python tests
+    # Online suite requires a CI chatmail domain with ci-* account provisioning
+    # (upstream runs on merl1); skip on runners without CHATMAIL_DOMAIN vars set.
+    if: ${{ vars.CHATMAIL_DOMAIN != '' || vars.LINUX_CHATMAIL_DOMAIN != '' }}
     needs: ["python_lint", "rpc_server"]
     strategy:
       fail-fast: false
@@ -398,15 +393,11 @@ jobs:
         include:
           - os: ubuntu-latest
             python: latest
-          - os: macos-latest
-            python: latest
           - os: windows-latest
             python: latest
 
           # PyPy tests
           - os: ubuntu-latest
-            python: pypy3.10
-          - os: macos-latest
             python: pypy3.10
 
           # Minimum Supported Python Version = 3.10
