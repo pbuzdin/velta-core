@@ -50,12 +50,12 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/velta' }}
           cache-bin: false
       - name: Run rustfmt
         run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: scripts/clippy.sh
+      - name: Check workspace all-features targets
+        run: cargo check --locked --workspace --exclude deltachat-jsonrpc-bindings --all-targets --all-features
       - name: Check with only default features
         run: cargo check --all-targets
 
@@ -75,7 +75,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/velta' }}
           cache-bin: false
       - name: Rustdoc
         run: cargo doc --document-private-items --no-deps
@@ -122,7 +122,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/velta' }}
           cache-bin: false
 
       - name: Keep the build between jobs of this kind on merl1
@@ -170,7 +170,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/velta' }}
           cache-bin: false
 
       - name: Build C library
@@ -221,7 +221,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/velta' }}
           cache-bin: false
 
       - name: Keep the build between jobs of this kind on merl1

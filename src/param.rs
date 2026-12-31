@@ -550,8 +550,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_params_unknown_key() -> Result<()> {
-        // 'Z' is used as a key that is known to be unused; these keys should be ignored silently by definition.
-        let p = Params::from_str("w=12\nZ=13\nh=14")?;
+        // '_' is known to be unused (Velta uses 'Z'); unknown keys should be ignored silently by definition.
+        let p = Params::from_str("w=12\n_=13\nh=14")?;
         assert_eq!(p.len(), 2);
         assert_eq!(p.get(Param::Width), Some("12"));
         assert_eq!(p.get(Param::Height), Some("14"));

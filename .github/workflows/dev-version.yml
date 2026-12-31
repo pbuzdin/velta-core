@@ -6,6 +6,8 @@ name: Check for -dev version
 
 on:
   pull_request:
+    branches:
+      - main
 
 permissions: {}
 
