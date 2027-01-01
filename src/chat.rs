@@ -1259,32 +1259,36 @@ pub struct Chat {
 impl Chat {
     /// Loads chat from the database by its ID.
     pub async fn load_from_db(context: &Context, chat_id: ChatId) -> Result<Self> {
+        let sql = format!("{}WHERE c.id=?;", Self::DB_SELECT_FROM);
         let mut chat = context
             .sql
-            .query_row(
-                "SELECT c.type, c.name, c.grpid, c.param, c.archived,
-                    c.blocked, c.locations_send_until, c.muted_until
-             FROM chats c
-             WHERE c.id=?;",
-                (chat_id,),
-                |row| {
-                    let c = Chat {
-                        id: chat_id,
-                        typ: row.get(0)?,
-                        name: row.get::<_, String>(1)?,
-                        grpid: row.get::<_, String>(2)?,
-                        param: row.get::<_, String>(3)?.parse().unwrap_or_default(),
-                        visibility: row.get(4)?,
-                        blocked: row.get::<_, Option<_>>(5)?.unwrap_or_default(),
-                        is_sending_locations: row.get(6)?,
-                        mute_duration: row.get(7)?,
-                    };
-                    Ok(c)
-                },
-            )
+            .query_row(&sql, (chat_id,), Self::from_db_row)
             .await
             .context(format!("Failed loading chat {chat_id} from database"))?;
+        Self::post_load_from_db(context, &mut chat).await;
+        Ok(chat)
+    }
 
+    const DB_SELECT_FROM: &str = "SELECT c.type, c.name, c.grpid, c.param, c.archived,
+                    c.blocked, c.locations_send_until, c.muted_until, c.id
+             FROM chats c
+             ";
+
+    fn from_db_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Chat {
+            id: row.get(8)?,
+            typ: row.get(0)?,
+            name: row.get::<_, String>(1)?,
+            grpid: row.get::<_, String>(2)?,
+            param: row.get::<_, String>(3)?.parse().unwrap_or_default(),
+            visibility: row.get(4)?,
+            blocked: row.get::<_, Option<_>>(5)?.unwrap_or_default(),
+            is_sending_locations: row.get(6)?,
+            mute_duration: row.get(7)?,
+        })
+    }
+
+    async fn post_load_from_db(context: &Context, chat: &mut Self) {
         if chat.id.is_archived_link() {
             chat.name = stock_str::archived_chats(context);
         } else {
@@ -1315,8 +1319,36 @@ impl Chat {
                 chat.name = stock_str::device_messages(context);
             }
         }
+    }
 
-        Ok(chat)
+    /// Loads several chats with one query per chunk; missing ids are omitted.
+    pub(crate) async fn load_many_from_db(
+        context: &Context,
+        chat_ids: &[ChatId],
+    ) -> Result<HashMap<ChatId, Self>> {
+        let mut out = HashMap::new();
+        for chunk in chat_ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("{}WHERE c.id IN ({marks})", Self::DB_SELECT_FROM);
+            let mut chats: Vec<Chat> = context
+                .sql
+                .query_map_vec(
+                    &sql,
+                    rusqlite::params_from_iter(chunk.iter().copied()),
+                    |row| Ok(Self::from_db_row(row)?),
+                )
+                .await?;
+            for chat in &mut chats {
+                Self::post_load_from_db(context, chat).await;
+            }
+            for chat in chats {
+                out.insert(chat.id, chat);
+            }
+        }
+        Ok(out)
     }
 
     /// Returns whether this is the `saved messages` chat
@@ -3075,11 +3107,13 @@ pub async fn get_chat_history_window(
         }
         let has_older = context
             .sql
-            .exists(
-                "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
+            .query_row_optional(
+                "SELECT 1 FROM msgs WHERE chat_id=?1 AND hidden=0 LIMIT 1",
                 (chat_id,),
+                |_| Ok(()),
             )
-            .await?;
+            .await?
+            .is_some();
         return Ok(ChatHistoryWindow {
             ids: Vec::new(),
             has_older,
@@ -3155,7 +3189,7 @@ async fn history_before(
                FROM msgs
               WHERE chat_id=?1
                 AND hidden=0
-                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))
+                AND (timestamp, id) < (?2, ?3)
               ORDER BY timestamp DESC, id DESC
               LIMIT ?4",
             (chat_id, ts, id, take),
@@ -3189,7 +3223,7 @@ async fn history_after(
                FROM msgs
               WHERE chat_id=?1
                 AND hidden=0
-                AND (timestamp > ?2 OR (timestamp = ?2 AND id > ?3))
+                AND (timestamp, id) > (?2, ?3)
               ORDER BY timestamp, id
               LIMIT ?4",
             (chat_id, ts, id, take),
@@ -3224,7 +3258,7 @@ async fn history_from(
                FROM msgs
               WHERE chat_id=?1
                 AND hidden=0
-                AND (timestamp > ?2 OR (timestamp = ?2 AND id >= ?3))
+                AND (timestamp, id) >= (?2, ?3)
               ORDER BY timestamp, id
               LIMIT ?4",
             (chat_id, ts, id, take),
@@ -3237,13 +3271,16 @@ async fn history_from(
     }
     let has_older = context
         .sql
-        .exists(
-            "SELECT COUNT(*) FROM msgs
+        .query_row_optional(
+            "SELECT 1 FROM msgs
               WHERE chat_id=?1 AND hidden=0
-                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
+                AND (timestamp, id) < (?2, ?3)
+              LIMIT 1",
             (chat_id, ts, id),
+            |_| Ok(()),
         )
-        .await?;
+        .await?
+        .is_some();
     Ok(ChatHistoryWindow {
         ids,
         has_older,
@@ -3259,49 +3296,51 @@ async fn history_around(
     before: usize,
     limit: usize,
 ) -> Result<ChatHistoryWindow> {
-    let idx = context
+    // Window slice from two bounded index seeks around the anchor.
+    // `rows` holds all visible rows a `pageBounds` window can touch; if
+    // `start`/`end` hits the end of `rows`, that side of the chat ends there.
+    let b_take = i64::try_from(before.saturating_add(limit).saturating_add(1)).unwrap_or(i64::MAX);
+    let mut older: Vec<MsgId> = context
         .sql
-        .count(
-            "SELECT COUNT(*) FROM msgs
-              WHERE chat_id=?1 AND hidden=0
-                AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))",
-            (chat_id, ts, id),
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp, id) < (?2, ?3)
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?4",
+            (chat_id, ts, id, b_take),
+            |row| Ok(row.get(0)?),
         )
         .await?;
-    let n = context
+    older.reverse();
+    let take = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let newer: Vec<MsgId> = context
         .sql
-        .count(
-            "SELECT COUNT(*) FROM msgs WHERE chat_id=?1 AND hidden=0",
-            (chat_id,),
+        .query_map_vec(
+            "SELECT id
+               FROM msgs
+              WHERE chat_id=?1
+                AND hidden=0
+                AND (timestamp, id) >= (?2, ?3)
+              ORDER BY timestamp, id
+              LIMIT ?4",
+            (chat_id, ts, id, take),
+            |row| Ok(row.get(0)?),
         )
         .await?;
-    let end = n.min(idx.saturating_sub(before).saturating_add(limit));
+    let older_len = older.len();
+    let mut rows = older;
+    rows.extend(newer);
+    let start_rel = older_len.saturating_sub(before);
+    let end = start_rel.saturating_add(limit).min(rows.len());
     let start = end.saturating_sub(limit);
-    let ids = if start == end {
-        Vec::new()
-    } else {
-        context
-            .sql
-            .query_map_vec(
-                "SELECT id
-                   FROM msgs
-                  WHERE chat_id=?1
-                    AND hidden=0
-                  ORDER BY timestamp, id
-                  LIMIT ?2 OFFSET ?3",
-                (
-                    chat_id,
-                    i64::try_from(end.saturating_sub(start)).unwrap_or(0),
-                    i64::try_from(start).unwrap_or(0),
-                ),
-                |row| Ok(row.get(0)?),
-            )
-            .await?
-    };
+    let has_newer = end < rows.len();
     Ok(ChatHistoryWindow {
-        ids,
+        ids: rows.into_iter().skip(start).take(limit).collect(),
         has_older: start > 0,
-        has_newer: end < n,
+        has_newer,
     })
 }
 
