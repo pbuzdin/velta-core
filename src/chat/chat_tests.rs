@@ -6840,7 +6840,7 @@ async fn test_chat_history_window_matches_page_bounds() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_chat_history_window_seek_sweep() -> Result<()> {
+async fn test_velta_chat_history_window_seek_sweep() -> Result<()> {
     let mut tcm = TestContextManager::new();
     let alice = tcm.alice().await;
     let bob = tcm.bob().await;
