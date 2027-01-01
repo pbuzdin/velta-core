@@ -1312,7 +1312,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_imex_failed_import_keeps_encryption_and_retry() -> Result<()> {
+    async fn test_velta_failed_import_keeps_encryption_and_retry() -> Result<()> {
         let (_backup_dir, backup, blob_name, backup_blob) = export_alice_with_avatar().await?;
         let expected_name = Some("Velta Restore Alice".to_string());
 
@@ -1377,7 +1377,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_imex_failed_import_keeps_original_db_and_blobs() -> Result<()> {
+    async fn test_velta_failed_import_keeps_original_db_and_blobs() -> Result<()> {
         let (backup_dir, backup, blob_name, _blob_bytes) = export_alice_with_avatar().await?;
         let target_dir = tempfile::tempdir()?;
         let target = new_velta_encrypted_unconfigured(target_dir.path()).await?;
