@@ -11,6 +11,27 @@
   </a>
 </p>
 
+## Velta core fork (`velta` branch)
+
+This repository is Velta's fork of `chatmail/core`. Upstream development is on
+`main`; Velta's production core branch is **`velta`** (version `2.73.0` in
+`Cargo.toml`), where Velta patches are committed directly rather than applied
+via the `tools/apply-core-patches.py` quilt (that quilt and the wasm patch
+series live in [`pbuzdin/velta`](https://github.com/pbuzdin/velta)).
+
+Current `velta` branch delta after the 2027-01-02 merge wave (PRs #13–#22 merged,
+0 open PRs on this branch; verified locally with `cargo fmt --check`, targeted
+`deltachat` lib nextest and `cargo check --locked -p deltachat-jsonrpc -p deltachat-rpc-server`):
+
+- **In-memory database key custody** — `deltachat::accounts::set_velta_db_key(Option<String>)` hands the DEK to core in memory; callers (KMP shim, Tauri, Velta CLI) never export `VELTA_DB_KEY` into process environments.
+- **Strict send pin and storage SQL (#18)** — strict send pin (`ui.velta.send_strict`) holds even when the pinned transport is paused (no silent failover to other relays). `get_chat_storage_bytes` runs one SQL query for file-bearing rows plus `spawn_blocking` file lookups instead of loading every `Message` row on async workers.
+- **Chat-list top-1 seeks and `get_chatlist_all` (#14, #20)** — batched chat-list last-message lookup uses correlated per-chat `LIMIT 1` index seeks instead of a `ROW_NUMBER()` window; new JSON-RPC `get_chatlist_all` hydrates the full ordered chat list in one RPC (for web/KMP full-list loaders).
+- **Lazy truncated full text (#20)** — `MessageObject` carries `textTruncated: boolean` instead of duplicating display-truncated bodies in `fullText`; `get_message_full_text` returns full text on demand via `Message::editable_full_text` (never for `mime_modified` HTML edits). `find_chats_by_refs` is `pbuzdin/velta`-only (group refs not yet on this branch).
+- **Backup staging, unpack hardening and short-read magic (#13, #21, #15)** — native restore stages in a profile-parent directory with an ephemeral `StagingPassphrase` encrypted staging DB, renames blobs with rollback-aside on `sql.import` failure and bumps `PRAGMA schema_version` after commit; unpack rejects path traversal, symlinks and duplicate blob basenames; failed imports leave target encryption and original DB/blobs intact. Encrypted backup magic detection uses non-consuming short-read-safe `fill_buf` peek and zeroizes key material.
+- **FTS5 trigram search index v2 (#17, #22)** — no `PRAGMA schema_version` write on normal opens (bump moved to `sql.import`), visible-only indexing, contentless table (`content=''`, `contentless_delete=1` — no `_content` duplicate text) and 1000-row keyset backfill chunks outside the open migration transaction with resume cursor and atomic `velta_msgs_search_idx_v2=1` marker. Ready queries use escaped-phrase `MATCH` + exact `IFNULL(txt_normalized, txt) LIKE ?` post-filter; while backfilling, `search_msgs` serves exact legacy `LIKE` scans.
+- **Minimal RPC trace parsing (#16)** — sidecar trace logs parse only a small field struct (payload-free fields: method, duration, status, numeric error code — never payloads or `error.message`).
+- **Dependencies / advisories** — `curve25519-dalek` is `4.1.4` in `Cargo.lock` (`RUSTSEC-2026-0620` fixed and unmasked). `rustls-webpki 0.102.8` is a direct dependency of `iroh 0.35` / `iroh-relay 0.35` (not only rustls): `RUSTSEC-2026-0382` (distrusted intermediates) and `hickory-proto 0.25.2` (`RUSTSEC-2026-0491`) stay in `deny.toml` ignores pending an iroh upgrade (no semver-compatible `0.102.x` / `0.25.x` fix); comments in `deny.toml` state this explicitly (#19). Tracked in `pbuzdin/velta` issue #55.
+
 The chatmail core library implements low-level network and encryption protocols, 
 integrated by many chat bots and higher level applications, 
 allowing to securely participate in the globally scaled e-mail server network. 
